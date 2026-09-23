@@ -15,12 +15,19 @@ npm install
 # Run in development
 npm run dev
 
+# Tests
+npm test
+
 # Build
 npm run build
 
 # Run built version
 node dist/cli.js
 ```
+
+`npm run preview -- <columns> <rows> <keys>` renders the app against a fake
+TTY and prints the screen, which is handy for checking layout changes at
+different terminal sizes without resizing a real terminal.
 
 ## Pull Request Guidelines
 
@@ -31,11 +38,11 @@ node dist/cli.js
 
 ## Ideas for Contributions
 
-- [ ] More filtering and sorting options
-- [ ] Better Windows process metadata
-- [ ] Export results to JSON/CSV
+- [ ] Better Windows process metadata (user, cwd)
+- [x] Export results to JSON/CSV (`pp --json`, `pp --csv`)
 - [ ] Additional port color themes
 - [ ] Mouse support
+- [ ] Docker container name for published ports (docker-proxy maps to a container)
 
 ## Code Style
 

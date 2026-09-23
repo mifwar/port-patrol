@@ -1,232 +1,277 @@
-import { execSync } from "child_process"
-import type { PortProcess } from "../types/index.js"
+import { execFile, spawn } from "node:child_process"
+import { promisify } from "node:util"
+import { describeBind, formatUptime } from "./format.js"
+import type { DetailLine, KillResult, PortProcess, ScanResult } from "../types/index.js"
+import {
+  parseLsofCwd,
+  parseLsofSockets,
+  parseNetstatTable,
+  parsePsTable,
+  parseSsTable,
+  parseTaskList,
+  summarizeSockets,
+  type SocketRecord
+} from "./parse.js"
 
-function run(cmd: string): string {
+const execFileAsync = promisify(execFile)
+
+const MAX_COMMAND_LENGTH = 500
+const PID_CHUNK = 200
+
+interface ExecResult {
+  ok: boolean
+  stdout: string
+  stderr: string
+  /** Executable does not exist on this machine. */
+  missing: boolean
+}
+
+async function tryExec(file: string, args: string[]): Promise<ExecResult> {
   try {
-    return execSync(cmd, { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"] }).trim()
-  } catch {
-    return ""
-  }
-}
-
-function getProcessCwd(pid: number): string | undefined {
-  // macOS: use lsof to get cwd
-  const output = run(`lsof -p ${pid} 2>/dev/null | grep cwd`)
-  if (output) {
-    const parts = output.split(/\s+/)
-    // cwd line format: COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME
-    const cwdPath = parts.slice(8).join(" ")
-    if (cwdPath && cwdPath !== "/") {
-      return cwdPath
-    }
-  }
-  return undefined
-}
-
-function normalizeProcessName(name: string): string {
-  return name.replace(/\\x20/g, " ")
-}
-
-export function getListeningPorts(): PortProcess[] {
-  const platform = process.platform
-  
-  if (platform === "darwin" || platform === "linux") {
-    return getPortsUnix()
-  } else if (platform === "win32") {
-    return getPortsWindows()
-  }
-  
-  return []
-}
-
-function getPortsUnix(): PortProcess[] {
-  const output = run("lsof -i -P -n -sTCP:LISTEN +c 0 2>/dev/null")
-  if (!output) return []
-
-  const lines = output.split("\n").slice(1) // Skip header
-  const processes: PortProcess[] = []
-  const seen = new Set<string>()
-
-  for (const line of lines) {
-    const parts = line.split(/\s+/)
-    if (parts.length < 9) continue
-
-    const [rawProcessName, pidStr, user, , , , , , addressPort] = parts
-    const processName = normalizeProcessName(rawProcessName)
-    const pid = parseInt(pidStr, 10)
-    
-    // Parse address:port
-    const lastColon = addressPort.lastIndexOf(":")
-    if (lastColon === -1) continue
-    
-    const address = addressPort.slice(0, lastColon)
-    const port = parseInt(addressPort.slice(lastColon + 1), 10)
-    
-    if (isNaN(port)) continue
-
-    const key = `${pid}:${port}`
-    if (seen.has(key)) continue
-    seen.add(key)
-
-    // Get full command
-    const command = run(`ps -p ${pid} -o command= 2>/dev/null`)
-
-    // Get cwd for interpreters (node, python, ruby, etc.) to show project path
-    let cwd: string | undefined
-    const interpreters = ["node", "python", "ruby", "php", "java", "deno", "bun"]
-    if (interpreters.some((i) => processName.toLowerCase().includes(i))) {
-      cwd = getProcessCwd(pid)
-    }
-
-    processes.push({
-      pid,
-      port,
-      protocol: "TCP",
-      state: "LISTEN",
-      address: address === "*" ? "0.0.0.0" : address,
-      processName,
-      command: command || processName,
-      user,
-      cwd
+    const { stdout, stderr } = await execFileAsync(file, args, {
+      maxBuffer: 32 * 1024 * 1024,
+      timeout: 15_000,
+      windowsHide: true
     })
+    return { ok: true, stdout, stderr, missing: false }
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException & { stdout?: string; stderr?: string }
+    return {
+      ok: false,
+      // lsof exits non-zero when nothing matches; the output is still usable.
+      stdout: typeof err.stdout === "string" ? err.stdout : "",
+      stderr: typeof err.stderr === "string" ? err.stderr : "",
+      missing: err.code === "ENOENT"
+    }
   }
+}
 
-  // Also get UDP
-  const udpOutput = run("lsof -i UDP -P -n +c 0 2>/dev/null")
-  if (udpOutput) {
-    const udpLines = udpOutput.split("\n").slice(1)
-    for (const line of udpLines) {
-      const parts = line.split(/\s+/)
-      if (parts.length < 9) continue
+/** A command that ran but failed is not the same as "nothing is listening". */
+function failure(result: ExecResult, command: string): string | null {
+  if (result.ok || result.stdout) return null
+  const detail = result.stderr.trim().split("\n")[0]
+  return detail ? `${command} failed: ${detail}` : null
+}
 
-      const [rawProcessName, pidStr, user, , , , , , addressPort] = parts
-      const processName = normalizeProcessName(rawProcessName)
-      const pid = parseInt(pidStr, 10)
-      
-      const lastColon = addressPort.lastIndexOf(":")
-      if (lastColon === -1) continue
-      
-      const address = addressPort.slice(0, lastColon)
-      const port = parseInt(addressPort.slice(lastColon + 1), 10)
-      
-      if (isNaN(port)) continue
+function chunk<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = []
+  for (let i = 0; i < items.length; i += size) chunks.push(items.slice(i, i + size))
+  return chunks
+}
 
-      const key = `${pid}:${port}:udp`
-      if (seen.has(key)) continue
-      seen.add(key)
+function shorten(command: string): string {
+  return command.length > MAX_COMMAND_LENGTH
+    ? `${command.slice(0, MAX_COMMAND_LENGTH - 1)}…`
+    : command
+}
 
-      const command = run(`ps -p ${pid} -o command= 2>/dev/null`).slice(0, 100)
+async function scanUnix(): Promise<{
+  sockets: SocketRecord[]
+  error: string | null
+  source: ScanResult["source"]
+}> {
+  const [tcp, udp] = await Promise.all([
+    tryExec("lsof", ["-i", "TCP", "-P", "-n", "-sTCP:LISTEN", "-F", "pcLunPT"]),
+    tryExec("lsof", ["-i", "UDP", "-P", "-n", "-F", "pcLunPT"])
+  ])
 
-      processes.push({
-        pid,
-        port,
-        protocol: "UDP",
-        state: "OPEN",
-        address: address === "*" ? "0.0.0.0" : address,
-        processName,
-        command: command || processName,
-        user
-      })
+  if (!tcp.missing) {
+    return {
+      sockets: [...parseLsofSockets(tcp.stdout), ...parseLsofSockets(udp.stdout)],
+      error: failure(tcp, "lsof"),
+      source: "lsof"
     }
   }
 
-  // Merge TCP and UDP entries for same port+pid
-  const merged = new Map<string, PortProcess>()
-  for (const proc of processes) {
-    const key = `${proc.port}:${proc.pid}`
-    const existing = merged.get(key)
-    if (existing) {
-      if (existing.protocol !== proc.protocol) {
-        existing.protocol = "BOTH"
+  if (process.platform === "linux") {
+    const ss = await tryExec("ss", ["-H", "-tulpn"])
+    if (!ss.missing) {
+      return { sockets: parseSsTable(ss.stdout), error: failure(ss, "ss"), source: "ss" }
+    }
+    return {
+      sockets: [],
+      error:
+        "Neither lsof nor ss is available. Install one: apt install lsof (or iproute2 for ss).",
+      source: "ss"
+    }
+  }
+
+  return {
+    sockets: [],
+    error:
+      "lsof was not found. Install it (macOS: xcode-select --install, Linux: apt install lsof).",
+    source: "lsof"
+  }
+}
+
+async function scanWindows(): Promise<{
+  sockets: SocketRecord[]
+  error: string | null
+  source: ScanResult["source"]
+}> {
+  const [tcp, udp, tasks] = await Promise.all([
+    tryExec("netstat", ["-ano", "-p", "TCP"]),
+    tryExec("netstat", ["-ano", "-p", "UDP"]),
+    tryExec("tasklist", ["/FO", "CSV", "/NH"])
+  ])
+
+  if (tcp.missing) return { sockets: [], error: "netstat was not found.", source: "netstat" }
+
+  const names = parseTaskList(tasks.stdout)
+  const sockets = [...parseNetstatTable(tcp.stdout), ...parseNetstatTable(udp.stdout)]
+  for (const socket of sockets) {
+    socket.command = names.get(socket.pid) ?? ""
+  }
+  return { sockets, error: failure(tcp, "netstat"), source: "netstat" }
+}
+
+/** Scan listening ports, enrich them with ps/lsof metadata, never throws. */
+export async function scanPorts(): Promise<ScanResult> {
+  const started = Date.now()
+  const scanned = process.platform === "win32" ? await scanWindows() : await scanUnix()
+  const ports = summarizeSockets(scanned.sockets)
+
+  const pids = [...new Set(ports.map((row) => row.pid).filter((pid) => pid > 0))]
+  if (pids.length > 0) {
+    const psOutputs = await Promise.all(
+      chunk(pids, PID_CHUNK).map((group) =>
+        tryExec("ps", ["-p", group.join(","), "-o", "pid=,ppid=,user=,%cpu=,%mem=,etime=,command="])
+      )
+    )
+    const meta = new Map(psOutputs.flatMap((output) => [...parsePsTable(output.stdout).entries()]))
+
+    const cwd =
+      process.platform === "win32"
+        ? new Map<number, string>()
+        : parseLsofCwd(
+            (
+              await Promise.all(
+                chunk(pids, PID_CHUNK).map((group) =>
+                  tryExec("lsof", ["-a", "-d", "cwd", "-p", group.join(","), "-Fn"])
+                )
+              )
+            )
+              .map((output) => output.stdout)
+              .join("")
+          )
+
+    for (const row of ports) {
+      const info = meta.get(row.pid)
+      if (info) {
+        row.ppid = info.ppid
+        row.user = row.user ?? info.user
+        row.cpu = info.cpu
+        row.mem = info.mem
+        row.elapsed = info.elapsed
+        if (info.command) row.command = shorten(info.command)
       }
-    } else {
-      merged.set(key, { ...proc })
+      const directory = cwd.get(row.pid)
+      if (directory) row.cwd = directory
     }
   }
 
-  return Array.from(merged.values()).sort((a, b) => a.port - b.port)
+  return {
+    ports,
+    error: scanned.error,
+    source: scanned.source,
+    scannedAt: Date.now(),
+    durationMs: Date.now() - started
+  }
 }
 
-function getPortsWindows(): PortProcess[] {
-  const output = run("netstat -ano -p TCP")
-  if (!output) return []
-
-  const lines = output.split("\n").slice(4) // Skip headers
-  const processes: PortProcess[] = []
-  const seen = new Set<string>()
-
-  for (const line of lines) {
-    const parts = line.trim().split(/\s+/)
-    if (parts.length < 5) continue
-
-    const [, localAddress, , state, pidStr] = parts
-    if (state !== "LISTENING") continue
-
-    const lastColon = localAddress.lastIndexOf(":")
-    if (lastColon === -1) continue
-
-    const address = localAddress.slice(0, lastColon)
-    const port = parseInt(localAddress.slice(lastColon + 1), 10)
-    const pid = parseInt(pidStr, 10)
-
-    if (isNaN(port) || isNaN(pid)) continue
-
-    const key = `${pid}:${port}`
-    if (seen.has(key)) continue
-    seen.add(key)
-
-    // Get process name
-    const tasklistOutput = run(`tasklist /FI "PID eq ${pid}" /FO CSV /NH`)
-    const processName = tasklistOutput.split(",")[0]?.replace(/"/g, "") || "unknown"
-
-    processes.push({
-      pid,
-      port,
-      protocol: "TCP",
-      state: "LISTENING",
-      address,
-      processName,
-      command: processName
-    })
+/**
+ * Signal a process. Uses the Node stdlib instead of shelling out to kill(1),
+ * which keeps the exit code/errno intact for error reporting.
+ */
+export function killProcess(pid: number, force: boolean): KillResult {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return { success: false, error: "This port has no known owner (requires elevated privileges)." }
+  }
+  if (pid === process.pid) {
+    return { success: false, error: "Refusing to kill port-patrol itself." }
   }
 
-  return processes.sort((a, b) => a.port - b.port)
-}
-
-export function killProcess(pid: number, force: boolean = false): { success: boolean; error?: string } {
   try {
-    const platform = process.platform
-    let cmd: string
-
-    if (platform === "win32") {
-      cmd = force ? `taskkill /PID ${pid} /F` : `taskkill /PID ${pid}`
-    } else {
-      cmd = force ? `kill -9 ${pid}` : `kill ${pid}`
-    }
-
-    execSync(cmd, { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"] })
+    process.kill(pid, force ? "SIGKILL" : "SIGTERM")
     return { success: true }
-  } catch (err) {
-    const error = err as Error
-    return { success: false, error: error.message }
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException
+    if (err.code === "EPERM") {
+      return {
+        success: false,
+        error: `Not permitted to signal ${pid} (owned by another user).`,
+        hint: `sudo kill ${force ? "-9 " : ""}${pid}`
+      }
+    }
+    if (err.code === "ESRCH") return { success: false, error: `Process ${pid} is already gone.` }
+    return { success: false, error: err.message }
   }
 }
 
-export function findProcessByPort(port: number): PortProcess | undefined {
-  const processes = getListeningPorts()
-  return processes.find((p) => p.port === port)
+/** Extra metadata for the details view, fetched on demand. */
+export async function getProcessDetails(row: PortProcess): Promise<DetailLine[]> {
+  const lines: DetailLine[] = [
+    { label: "Port", value: `${row.port} (${row.protocol})` },
+    { label: "Bind", value: describeBind(row) },
+    { label: "Process", value: row.processName },
+    { label: "PID", value: String(row.pid) },
+    { label: "User", value: row.user ?? "unknown" },
+    { label: "Uptime", value: formatUptime(row.elapsed) },
+    { label: "CPU / MEM", value: `${row.cpu ?? 0}% / ${row.mem ?? 0}%` }
+  ]
+
+  if (process.platform !== "win32" && row.pid > 0) {
+    const [own, parent] = await Promise.all([
+      tryExec("ps", ["-p", String(row.pid), "-o", "lstart="]),
+      row.ppid && row.ppid > 0
+        ? tryExec("ps", ["-p", String(row.ppid), "-o", "pid=,command="])
+        : null
+    ])
+
+    const started = own.stdout.trim()
+    if (started) lines.push({ label: "Started", value: started })
+
+    if (parent?.stdout.trim()) lines.push({ label: "Parent", value: shorten(parent.stdout.trim()) })
+
+    if (!row.cwd) {
+      const cwd = parseLsofCwd(
+        (await tryExec("lsof", ["-a", "-d", "cwd", "-p", String(row.pid), "-Fn"])).stdout
+      )
+      const directory = cwd.get(row.pid)
+      if (directory) lines.push({ label: "CWD", value: directory })
+    }
+  }
+
+  if (row.cwd) lines.push({ label: "CWD", value: row.cwd })
+  if (row.command) lines.push({ label: "Command", value: row.command })
+  return lines
 }
 
-export function getProcessDetails(pid: number): string {
-  const platform = process.platform
-  
-  if (platform === "darwin" || platform === "linux") {
-    const info = run(`ps -p ${pid} -o pid,ppid,user,%cpu,%mem,etime,command 2>/dev/null`)
-    return info || "Process not found"
-  } else if (platform === "win32") {
-    const info = run(`tasklist /FI "PID eq ${pid}" /V /FO LIST`)
-    return info || "Process not found"
+/** Copy text with the platform clipboard tool. Returns false when none exists. */
+export async function copyToClipboard(text: string): Promise<boolean> {
+  const candidates: Array<[string, string[]]> =
+    process.platform === "darwin"
+      ? [["pbcopy", []]]
+      : process.platform === "win32"
+        ? [["clip", []]]
+        : [
+            ["wl-copy", []],
+            ["xclip", ["-selection", "clipboard"]],
+            ["xsel", ["--clipboard", "--input"]]
+          ]
+
+  for (const [command, args] of candidates) {
+    const ok = await new Promise<boolean>((resolve) => {
+      try {
+        const child = spawn(command, args, { stdio: ["pipe", "ignore", "ignore"] })
+        child.on("error", () => resolve(false))
+        child.on("close", (code) => resolve(code === 0))
+        child.stdin.end(text)
+      } catch {
+        resolve(false)
+      }
+    })
+    if (ok) return true
   }
-  
-  return "Unsupported platform"
+  return false
 }

@@ -1,383 +1,428 @@
-import React, { useState, useEffect, useCallback, useMemo, useReducer } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Box, Text, useInput, useStdout } from "ink"
 import Fuse from "fuse.js"
+import { userInfo } from "node:os"
 import { Header } from "./components/Header.js"
-import { ProcessList } from "./components/ProcessList.js"
+import { PeekLine, ProcessList } from "./components/ProcessList.js"
 import { KillConfirm } from "./components/KillConfirm.js"
 import { SearchInput } from "./components/SearchInput.js"
 import { HelpModal } from "./components/HelpModal.js"
 import { ProcessDetails } from "./components/ProcessDetails.js"
 import { StatusBar } from "./components/StatusBar.js"
-import { getListeningPorts, getProcessDetails, killProcess } from "./utils/process.js"
-import type { PortProcess, ViewMode, SortField, SortOrder } from "./types/index.js"
+import { copyToClipboard, getProcessDetails, killProcess, scanPorts } from "./utils/process.js"
+import { formatAge, keyOf, whereOf } from "./utils/format.js"
+import type {
+  DetailLine,
+  PortProcess,
+  ScanResult,
+  SortField,
+  SortOrder,
+  ViewMode
+} from "./types/index.js"
 
 interface Props {
   onExit: () => void
   initialPort?: number
+  watch?: boolean
 }
 
-interface UiState {
-  selectedIndex: number
-  scrollOffset: number
-  viewMode: ViewMode
-  searchQuery: string
-  sortField: SortField
-  sortOrder: SortOrder
+interface Message {
+  text: string
+  type: "info" | "success" | "error"
 }
 
-type UiAction =
-  | { type: "navigate"; direction: "up" | "down"; listLength: number; maxVisible: number }
-  | { type: "jumpTop" }
-  | { type: "jumpBottom"; listLength: number; maxVisible: number }
-  | { type: "setViewMode"; mode: ViewMode }
-  | { type: "setSearch"; query: string }
-  | { type: "appendSearch"; char: string }
-  | { type: "backspaceSearch" }
-  | { type: "clearSearch" }
-  | { type: "toggleSort" }
-  | { type: "toggleSortOrder" }
-  | { type: "reset" }
+const REFRESH_MS = 2000
+const SORT_FIELDS: SortField[] = ["port", "pid", "name"]
 
-function uiReducer(state: UiState, action: UiAction): UiState {
-  switch (action.type) {
-    case "navigate": {
-      const { direction, listLength, maxVisible } = action
-      if (listLength === 0) return state
-
-      const nextIndex =
-        direction === "down"
-          ? Math.min(state.selectedIndex + 1, listLength - 1)
-          : Math.max(state.selectedIndex - 1, 0)
-
-      // Keep selected item visible with some padding
-      let nextScroll = state.scrollOffset
-      if (nextIndex < nextScroll) {
-        nextScroll = nextIndex
-      } else if (nextIndex >= nextScroll + maxVisible) {
-        nextScroll = nextIndex - maxVisible + 1
-      }
-      nextScroll = Math.max(0, Math.min(nextScroll, listLength - maxVisible))
-
-      return { ...state, selectedIndex: nextIndex, scrollOffset: nextScroll }
-    }
-    case "jumpTop":
-      return { ...state, selectedIndex: 0, scrollOffset: 0 }
-    case "jumpBottom": {
-      const { listLength, maxVisible } = action
-      const lastIndex = Math.max(0, listLength - 1)
-      return {
-        ...state,
-        selectedIndex: lastIndex,
-        scrollOffset: Math.max(0, listLength - maxVisible)
-      }
-    }
-    case "setViewMode":
-      return { ...state, viewMode: action.mode }
-    case "setSearch":
-      return { ...state, searchQuery: action.query, selectedIndex: 0, scrollOffset: 0 }
-    case "appendSearch":
-      return {
-        ...state,
-        searchQuery: state.searchQuery + action.char,
-        selectedIndex: 0,
-        scrollOffset: 0
-      }
-    case "backspaceSearch":
-      return {
-        ...state,
-        searchQuery: state.searchQuery.slice(0, -1),
-        selectedIndex: 0,
-        scrollOffset: 0
-      }
-    case "clearSearch":
-      return { ...state, searchQuery: "", viewMode: "list", selectedIndex: 0, scrollOffset: 0 }
-    case "toggleSort": {
-      const fields: SortField[] = ["port", "pid", "name"]
-      const currentIdx = fields.indexOf(state.sortField)
-      const nextField = fields[(currentIdx + 1) % fields.length]
-      return { ...state, sortField: nextField, selectedIndex: 0, scrollOffset: 0 }
-    }
-    case "toggleSortOrder":
-      return {
-        ...state,
-        sortOrder: state.sortOrder === "asc" ? "desc" : "asc",
-        selectedIndex: 0,
-        scrollOffset: 0
-      }
-    case "reset":
-      return { ...state, selectedIndex: 0, scrollOffset: 0, viewMode: "list" }
-    default:
-      return state
-  }
+/** Filter queries are typed or pasted: keep them single-line and short. */
+function sanitize(input: string): string {
+  return input
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .slice(0, 64)
 }
 
-export function App({ onExit, initialPort }: Props) {
-  const { stdout } = useStdout()
-  const width = stdout?.columns || 100
-  const height = stdout?.rows || 24
-
-  const [processes, setProcesses] = useState<PortProcess[]>([])
-  const [isLoading, setIsLoading] = useState(true)
-  const [message, setMessage] = useState<{
-    text: string
-    type: "info" | "success" | "error"
-  } | null>(null)
-
-  const [ui, dispatch] = useReducer(uiReducer, {
-    selectedIndex: 0,
-    scrollOffset: 0,
-    viewMode: "list",
-    searchQuery: initialPort ? String(initialPort) : "",
-    sortField: "port",
-    sortOrder: "asc"
+function sortRows(rows: PortProcess[], field: SortField, order: SortOrder): PortProcess[] {
+  const direction = order === "asc" ? 1 : -1
+  return [...rows].sort((a, b) => {
+    const compare =
+      field === "port"
+        ? a.port - b.port
+        : field === "pid"
+          ? a.pid - b.pid
+          : a.processName.localeCompare(b.processName)
+    return compare * direction || a.port - b.port
   })
+}
 
-  const headerHeight = ui.searchQuery || ui.viewMode === "search" ? 4 : 3
-  const footerHeight = 2
-  const listHeaderHeight = 2
-  const modalHeight = ui.viewMode !== "list" && ui.viewMode !== "search" ? 12 : 0
+function clampOffset(offset: number, index: number, maxVisible: number, length: number): number {
+  const maxOffset = Math.max(0, length - maxVisible)
+  if (index < offset) return Math.min(index, maxOffset)
+  if (index >= offset + maxVisible) return Math.min(index - maxVisible + 1, maxOffset)
+  return Math.min(offset, maxOffset)
+}
 
-  const refresh = useCallback(() => {
-    setIsLoading(true)
-    const ports = getListeningPorts()
-    setProcesses(ports)
-    setIsLoading(false)
+export function App({ onExit, initialPort, watch = true }: Props) {
+  const { stdout } = useStdout()
+  const width = stdout?.columns ?? 100
+  const height = stdout?.rows ?? 30
+  // Leave the last row unused: Ink repaints the whole screen when the frame is
+  // as tall as the terminal, which flickers on every live refresh.
+  const layoutHeight = Math.max(1, height - 1)
+
+  const [scan, setScan] = useState<ScanResult | null>(null)
+  const [scanning, setScanning] = useState(false)
+  const [message, setMessage] = useState<Message | null>(null)
+  const [mode, setMode] = useState<ViewMode>("list")
+  const [search, setSearch] = useState(initialPort ? String(initialPort) : "")
+  const [sortField, setSortField] = useState<SortField>("port")
+  const [sortOrder, setSortOrder] = useState<SortOrder>("asc")
+  const [showUdp, setShowUdp] = useState(true)
+  const [live, setLive] = useState(watch)
+  const [cursor, setCursor] = useState(0)
+  const [anchor, setAnchor] = useState<string | null>(null)
+  const [scroll, setScroll] = useState(0)
+  // Dialogs act on the row captured when they opened: a live refresh must not
+  // be able to swap a different process under a pending kill confirmation.
+  const [killTarget, setKillTarget] = useState<{ row: PortProcess; force: boolean } | null>(null)
+  const [detailsTarget, setDetailsTarget] = useState<PortProcess | null>(null)
+  const [details, setDetails] = useState<{ lines: DetailLine[]; loading: boolean }>({
+    lines: [],
+    loading: false
+  })
+  const [now, setNow] = useState(() => Date.now())
+
+  const scanningRef = useRef(false)
+  const detailsRequest = useRef(0)
+  const messageTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const refresh = useCallback(async () => {
+    if (scanningRef.current) return
+    scanningRef.current = true
+    setScanning(true)
+    try {
+      setScan(await scanPorts())
+      setNow(Date.now())
+    } finally {
+      scanningRef.current = false
+      setScanning(false)
+    }
+  }, [])
+
+  const showMessage = useCallback((text: string, type: Message["type"] = "info") => {
+    if (messageTimer.current) clearTimeout(messageTimer.current)
+    setMessage({ text, type })
+    messageTimer.current = setTimeout(() => setMessage(null), 3000)
   }, [])
 
   useEffect(() => {
-    refresh()
+    void refresh()
+    return () => {
+      if (messageTimer.current) clearTimeout(messageTimer.current)
+    }
   }, [refresh])
 
-  const showMessage = useCallback(
-    (text: string, type: "info" | "success" | "error" = "info") => {
-      setMessage({ text, type })
-      setTimeout(() => setMessage(null), 3000)
-    },
-    []
+  // Live refresh: rescan in the background and keep the selection anchored.
+  useEffect(() => {
+    if (!live) return
+    const timer = setInterval(() => void refresh(), REFRESH_MS)
+    return () => clearInterval(timer)
+  }, [live, refresh])
+
+  const all = scan?.ports ?? []
+  const udpCount = useMemo(() => all.filter((row) => row.protocol === "UDP").length, [all])
+
+  // Hiding UDP keeps TCP and dual-protocol rows: those still hold a TCP port.
+  const pool = useMemo(
+    () => (showUdp ? all : all.filter((row) => row.protocol !== "UDP")),
+    [all, showUdp]
   )
 
   const fuse = useMemo(
     () =>
-      new Fuse(processes, {
+      new Fuse(pool, {
         keys: ["port", "processName", "command", "user", "cwd"],
         threshold: 0.4,
-        ignoreLocation: true,
-        findAllMatches: true
+        ignoreLocation: true
       }),
-    [processes]
+    [pool]
   )
 
-  const filteredProcesses = useMemo(() => {
-    let result = processes
-
-    if (ui.searchQuery) {
-      // Check if it's a port number search
-      const portNum = parseInt(ui.searchQuery, 10)
-      if (!isNaN(portNum)) {
-        result = processes.filter((p) => String(p.port).includes(ui.searchQuery))
-      } else {
-        result = fuse.search(ui.searchQuery).map((r) => r.item)
-      }
+  const rows = useMemo(() => {
+    const query = search.trim()
+    let result = pool
+    if (query) {
+      // Exact substring matches first; fuzzy only as a fallback for typos, so
+      // "postgre" does not pull in loose matches like "replicatord".
+      const needle = query.toLowerCase()
+      const direct = pool.filter(
+        (row) =>
+          String(row.port).includes(needle) ||
+          [row.processName, row.command, row.cwd, row.user].some((value) =>
+            value?.toLowerCase().includes(needle)
+          )
+      )
+      result = direct.length > 0 ? direct : fuse.search(query).map((hit) => hit.item)
     }
+    return sortRows(result, sortField, sortOrder)
+  }, [pool, search, fuse, sortField, sortOrder])
 
-    // Sort
-    result = [...result].sort((a, b) => {
-      let cmp = 0
-      switch (ui.sortField) {
-        case "port":
-          cmp = a.port - b.port
-          break
-        case "pid":
-          cmp = a.pid - b.pid
-          break
-        case "name":
-          cmp = a.processName.localeCompare(b.processName)
-          break
-      }
-      return ui.sortOrder === "asc" ? cmp : -cmp
-    })
+  const selectedIndex = useMemo(() => {
+    if (anchor) {
+      const found = rows.findIndex((row) => keyOf(row) === anchor)
+      if (found >= 0) return found
+    }
+    return Math.min(cursor, Math.max(0, rows.length - 1))
+  }, [rows, anchor, cursor])
 
-    return result
-  }, [processes, ui.searchQuery, ui.sortField, ui.sortOrder, fuse])
+  // Keep the selection anchored to a live row: without this a refresh that
+  // inserts or removes a row above the cursor would move the highlight.
+  useEffect(() => {
+    if (rows.length === 0) return
+    if (anchor && rows.some((row) => keyOf(row) === anchor)) return
+    setAnchor(keyOf(rows[Math.min(cursor, rows.length - 1)]))
+  }, [rows, anchor, cursor])
 
-  const baseMaxVisible = Math.max(
+  const selected = rows[selectedIndex]
+
+  // A dialog whose process is gone must not leave the list input disabled.
+  useEffect(() => {
+    const gone = (key: string) => !rows.some((row) => keyOf(row) === key)
+    if (mode === "kill" && killTarget && gone(keyOf(killTarget.row))) {
+      setKillTarget(null)
+      setMode("list")
+    }
+    if (mode === "details" && detailsTarget && gone(keyOf(detailsTarget))) {
+      setDetailsTarget(null)
+      setMode("list")
+    }
+  }, [mode, rows, killTarget, detailsTarget])
+
+  const searching = mode === "search" || search.length > 0
+  const modal = mode === "kill" || mode === "help" || mode === "details"
+  const showPeek = !modal && layoutHeight >= 14
+  const maxVisible = Math.max(
     1,
-    height - headerHeight - footerHeight - listHeaderHeight - modalHeight
+    layoutHeight - (2 + (searching ? 1 : 0) + 1 + (showPeek ? 1 : 0) + 2)
   )
-  const showScrollIndicators = filteredProcesses.length > baseMaxVisible
-  const maxVisible = Math.max(1, baseMaxVisible - (showScrollIndicators ? 2 : 0))
+  const offset = clampOffset(scroll, selectedIndex, maxVisible, rows.length)
+  const scrollHint =
+    rows.length > maxVisible
+      ? `${offset > 0 ? `↑${offset} ` : ""}${offset + maxVisible < rows.length ? `↓${rows.length - offset - maxVisible} ` : ""}${selectedIndex + 1}/${rows.length}`
+      : ""
 
-  const selectedProcess = filteredProcesses[ui.selectedIndex]
-  const selectedDetails = useMemo(() => {
-    if (ui.viewMode !== "details" || !selectedProcess) return ""
-    return getProcessDetails(selectedProcess.pid)
-  }, [ui.viewMode, selectedProcess?.pid])
+  const notFoundRows = search.trim() && rows.length === 0
+
+  const select = useCallback(
+    (index: number) => {
+      const next = Math.max(0, Math.min(index, rows.length - 1))
+      setCursor(next)
+      setAnchor(rows[next] ? keyOf(rows[next]) : null)
+      setScroll((current) => clampOffset(current, next, maxVisible, rows.length))
+    },
+    [rows, maxVisible]
+  )
+
+  const currentUser = useMemo(() => {
+    try {
+      return userInfo().username
+    } catch {
+      return undefined
+    }
+  }, [])
+  const isRoot = typeof process.getuid === "function" && process.getuid() === 0
+  const canSignal = (row: PortProcess) => isRoot || !row.user || row.user === currentUser
+
+  const openDetails = useCallback((row: PortProcess) => {
+    const request = ++detailsRequest.current
+    setDetailsTarget(row)
+    setDetails({ lines: [], loading: true })
+    setMode("details")
+    void getProcessDetails(row).then((lines) => {
+      if (detailsRequest.current === request) setDetails({ lines, loading: false })
+    })
+  }, [])
 
   const handleKill = useCallback(
     (force: boolean) => {
-      if (!selectedProcess) return
-      dispatch({ type: "setViewMode", mode: "list" })
+      const target = killTarget?.row
+      setKillTarget(null)
+      setMode("list")
+      if (!target) return
 
-      const result = killProcess(selectedProcess.pid, force)
+      const result = killProcess(target.pid, force)
       if (result.success) {
-        showMessage(`Killed process ${selectedProcess.pid} (port ${selectedProcess.port})`, "success")
-        setTimeout(refresh, 500)
+        showMessage(
+          `Sent ${force ? "SIGKILL" : "SIGTERM"} to ${target.processName} (pid ${target.pid}) — port ${target.port}`,
+          "success"
+        )
+        setTimeout(() => void refresh(), 400)
       } else {
-        showMessage(result.error || "Failed to kill process", "error")
+        showMessage(result.error ?? "Failed to kill process", "error")
+        if (result.hint) setTimeout(() => showMessage(result.hint!, "info"), 3000)
       }
     },
-    [selectedProcess, refresh, showMessage]
+    [killTarget, refresh, showMessage]
   )
 
-  useInput((input, key) => {
-    // Search mode input handling
-    if (ui.viewMode === "search") {
+  const handleCopy = useCallback(() => {
+    if (!selected) return
+    const text = whereOf(selected)
+    void copyToClipboard(text).then((ok) =>
+      showMessage(
+        ok ? `Copied: ${text}` : "Clipboard tool not found (pbcopy/clip/wl-copy)",
+        ok ? "success" : "error"
+      )
+    )
+  }, [selected, showMessage])
+
+  useInput(
+    (input, key) => {
+      if (input === "q" || (input === "c" && key.ctrl)) {
+        onExit()
+        return
+      }
       if (key.escape) {
-        if (ui.searchQuery) {
-          dispatch({ type: "clearSearch" })
-        } else {
-          dispatch({ type: "setViewMode", mode: "list" })
-        }
-      } else if (key.return) {
-        dispatch({ type: "setViewMode", mode: "list" })
-      } else if (key.backspace || key.delete) {
-        dispatch({ type: "backspaceSearch" })
-      } else if (input && input.length === 1 && !key.ctrl && !key.meta) {
-        dispatch({ type: "appendSearch", char: input })
+        if (search) setSearch("")
+        return
       }
-      return
-    }
-
-    // Modal open - ignore other inputs
-    if (ui.viewMode === "kill" || ui.viewMode === "help" || ui.viewMode === "details") return
-
-    // Normal mode
-    if (input === "q" || (input === "c" && key.ctrl)) {
-      onExit()
-      return
-    }
-
-    if (key.escape) {
-      if (ui.searchQuery) {
-        dispatch({ type: "clearSearch" })
+      // Pasted text (Ink delivers multi-character chunks as one call): treat it
+      // as a filter query instead of dropping it. Newlines would render as an
+      // extra row and blow the layout budget.
+      if (input.length > 1 && !key.ctrl && !key.meta) {
+        setSearch(sanitize(input))
+        setMode("search")
+        return
       }
-      return
-    }
+      if (key.upArrow || input === "k") select(selectedIndex - 1)
+      else if (key.downArrow || input === "j") select(selectedIndex + 1)
+      else if (input === "g") select(0)
+      else if (input === "G") select(rows.length - 1)
+      else if (input === "/" || input === "f") setMode("search")
+      else if (key.return && selected) {
+        setKillTarget({ row: selected, force: false })
+        setMode("kill")
+      } else if (input === "K" && selected) {
+        setKillTarget({ row: selected, force: true })
+        setMode("kill")
+      } else if (input === "i" && selected) openDetails(selected)
+      else if (input === "r") {
+        void refresh()
+        showMessage("Rescanning…")
+      } else if (input === "w") {
+        setLive(!live)
+        showMessage(live ? "Live refresh paused" : "Live refresh on")
+      } else if (input === "t") {
+        setShowUdp(!showUdp)
+        showMessage(showUdp ? `Hiding ${udpCount} UDP ports` : "Showing UDP ports")
+      } else if (input === "s") {
+        setSortField((field) => SORT_FIELDS[(SORT_FIELDS.indexOf(field) + 1) % SORT_FIELDS.length])
+      } else if (input === "o") {
+        setSortOrder((order) => (order === "asc" ? "desc" : "asc"))
+      } else if (input === "?") setMode("help")
+      else if (input === "c") handleCopy()
+    },
+    { isActive: mode === "list" }
+  )
 
-    if (input === "/" || input === "f") {
-      dispatch({ type: "setViewMode", mode: "search" })
-      return
-    }
+  const hints =
+    width >= 104
+      ? "↑↓ move · / filter · ⏎ kill · i details · c copy · r rescan · w live · t udp · s sort · ? help · q quit"
+      : width >= 72
+        ? "↑↓ · / filter · ⏎ kill · i details · ? help · q quit"
+        : "↑↓ · / · ⏎ · ? · q"
 
-    if (input === "j" || key.downArrow) {
-      dispatch({
-        type: "navigate",
-        direction: "down",
-        listLength: filteredProcesses.length,
-        maxVisible
-      })
-    } else if (input === "k" || key.upArrow) {
-      dispatch({
-        type: "navigate",
-        direction: "up",
-        listLength: filteredProcesses.length,
-        maxVisible
-      })
-    } else if (input === "g") {
-      dispatch({ type: "jumpTop" })
-    } else if (input === "G") {
-      dispatch({ type: "jumpBottom", listLength: filteredProcesses.length, maxVisible })
-    } else if (key.return) {
-      if (selectedProcess) {
-        dispatch({ type: "setViewMode", mode: "kill" })
-      }
-    } else if (input === "K") {
-      // Quick force kill
-      if (selectedProcess) {
-        const result = killProcess(selectedProcess.pid, true)
-        if (result.success) {
-          showMessage(
-            `Force killed ${selectedProcess.pid} (port ${selectedProcess.port})`,
-            "success"
-          )
-          setTimeout(refresh, 500)
-        } else {
-          showMessage(result.error || "Failed to kill", "error")
-        }
-      }
-    } else if (input === "r") {
-      refresh()
-      showMessage("Refreshed", "success")
-    } else if (input === "s") {
-      dispatch({ type: "toggleSort" })
-    } else if (input === "o") {
-      dispatch({ type: "toggleSortOrder" })
-    } else if (input === "?") {
-      dispatch({ type: "setViewMode", mode: "help" })
-    } else if (input === "i") {
-      if (selectedProcess) {
-        dispatch({ type: "setViewMode", mode: "details" })
-      }
-    }
-  })
+  const modalMaxHeight = layoutHeight - (searching ? 5 : 4)
 
-  if (isLoading && processes.length === 0) {
+  if (width < 40 || layoutHeight < 7) {
     return (
-      <Box padding={2}>
-        <Text color="#60a5fa">Scanning ports...</Text>
+      <Box padding={1}>
+        <Text color="#fbbf24">
+          Terminal too small ({width}×{height}). Port Patrol needs at least 40×8.
+        </Text>
       </Box>
     )
   }
 
   return (
-    <Box flexDirection="column" width={width} height={height}>
-      <Header totalPorts={filteredProcesses.length} filterQuery={ui.searchQuery} />
+    <Box flexDirection="column" width={width} height={layoutHeight}>
+      <Header
+        shown={rows.length}
+        total={all.length}
+        live={live}
+        scanning={scanning}
+        age={scan ? formatAge(scan.scannedAt, now) : "…"}
+        width={width}
+      />
 
-      {ui.viewMode === "search" && <SearchInput value={ui.searchQuery} />}
+      {searching && (
+        <SearchInput
+          value={search}
+          matches={rows.length}
+          width={width}
+          isActive={mode === "search"}
+          onAppend={(text) => setSearch((value) => sanitize(value + text))}
+          onBackspace={() => setSearch((value) => value.slice(0, -1))}
+          onClear={() => setSearch("")}
+          onClose={() => setMode("list")}
+        />
+      )}
 
-      <Box flexGrow={1} flexDirection="column" marginTop={1}>
-        {(ui.viewMode === "list" || ui.viewMode === "search") && (
-          <ProcessList
-            processes={filteredProcesses}
-            selectedIndex={ui.selectedIndex}
-            scrollOffset={ui.scrollOffset}
-            maxVisible={maxVisible}
-            showScrollIndicators={showScrollIndicators}
+      <Box flexDirection="column" flexGrow={1}>
+        {mode === "kill" && killTarget && (
+          <KillConfirm
+            key={`${keyOf(killTarget.row)}:${killTarget.force}`}
+            process={killTarget.row}
+            canSignal={canSignal(killTarget.row)}
+            initialForce={killTarget.force}
+            width={width}
+            maxHeight={modalMaxHeight}
+            onConfirm={handleKill}
+            onCancel={() => {
+              setKillTarget(null)
+              setMode("list")
+            }}
           />
         )}
 
-        {ui.viewMode === "kill" && selectedProcess && (
-          <Box paddingX={1}>
-            <KillConfirm
-              process={selectedProcess}
-              onConfirm={handleKill}
-              onCancel={() => dispatch({ type: "setViewMode", mode: "list" })}
-            />
-          </Box>
+        {mode === "help" && (
+          <HelpModal width={width} maxHeight={modalMaxHeight} onClose={() => setMode("list")} />
         )}
 
-        {ui.viewMode === "help" && (
-          <Box paddingX={1}>
-            <HelpModal onClose={() => dispatch({ type: "setViewMode", mode: "list" })} />
-          </Box>
+        {mode === "details" && detailsTarget && (
+          <ProcessDetails
+            process={detailsTarget}
+            details={details.lines}
+            loading={details.loading}
+            width={width}
+            maxHeight={modalMaxHeight}
+            onClose={() => setMode("list")}
+          />
         )}
 
-        {ui.viewMode === "details" && selectedProcess && (
-          <Box paddingX={1}>
-            <ProcessDetails
-              process={selectedProcess}
-              details={selectedDetails}
-              onClose={() => dispatch({ type: "setViewMode", mode: "list" })}
+        {(mode === "list" || mode === "search") && (
+          <>
+            <ProcessList
+              rows={rows}
+              selectedIndex={selectedIndex}
+              offset={offset}
+              maxVisible={maxVisible}
+              width={width}
+              sortField={sortField}
+              sortOrder={sortOrder}
+              udpHidden={notFoundRows && !showUdp ? udpCount : 0}
             />
-          </Box>
+            {showPeek && maxVisible > 1 && (
+              <PeekLine row={selected} width={width} scrollHint={scrollHint} />
+            )}
+          </>
         )}
       </Box>
 
       <StatusBar
-        message={message?.text}
-        messageType={message?.type}
-        sortField={ui.sortField}
-        sortOrder={ui.sortOrder}
+        hints={hints}
+        message={scan?.error ?? message?.text ?? null}
+        messageType={scan?.error ? "error" : message?.type}
       />
     </Box>
   )

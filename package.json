@@ -34,6 +34,8 @@
     "dev": "npx tsx src/cli.ts",
     "build": "tsc -p tsconfig.build.json",
     "postbuild": "chmod +x dist/cli.js",
+    "test": "tsx --test src/**/*.test.ts",
+    "preview": "tsx scripts/preview.tsx",
     "prepublishOnly": "npm run build",
     "format": "prettier . --write",
     "format:check": "prettier . --check"

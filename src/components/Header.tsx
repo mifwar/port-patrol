@@ -1,40 +1,53 @@
-import React from "react"
 import { Box, Text } from "ink"
 
 interface Props {
-  totalPorts: number
-  filterQuery: string
+  shown: number
+  total: number
+  live: boolean
+  scanning: boolean
+  age: string
+  width: number
 }
 
-export function Header({ totalPorts, filterQuery }: Props) {
+export function Header({ shown, total, live, scanning, age, width }: Props) {
+  const right =
+    width < 64
+      ? live
+        ? "● live"
+        : "○ paused"
+      : `${live ? "● live" : "○ paused"} · ${scanning ? "scanning…" : `${total} ports · ${age}`}`
+
+  const parts = ["who's using my ports?"]
+  if (shown !== total) parts.push(`${shown}/${total} shown`)
+
+  // Pre-truncated: two flex siblings would otherwise overlap on narrow panes.
+  const room = width - 2 - right.length - 1
+  const brand = "Port Patrol".slice(0, Math.max(1, room - 1))
+  let tail = ` · ${parts.join(" · ")}`
+  if (brand.length + tail.length > room) {
+    tail = room - brand.length > 12 ? `${tail.slice(0, room - brand.length - 1)}…` : ""
+  }
+
   return (
     <Box
-      flexDirection="column"
+      paddingX={1}
+      justifyContent="space-between"
       borderStyle="single"
       borderBottom
       borderTop={false}
       borderLeft={false}
       borderRight={false}
-      borderColor="#3b3b3b"
-      paddingX={1}
+      borderColor="#27272a"
     >
-      <Box justifyContent="space-between">
-        <Text>
-          <Text color="#f87171" bold>
-            Port Patrol
-          </Text>
-          <Text color="#6b7280"> - Who's using my ports?</Text>
+      <Text wrap="truncate">
+        <Text bold color="#f87171">
+          {brand}
         </Text>
-        <Text color="#6b7280">
-          {totalPorts} listening {totalPorts === 1 ? "port" : "ports"}
-        </Text>
-      </Box>
-      {filterQuery && (
-        <Box>
-          <Text color="#6b7280">Filter: </Text>
-          <Text color="#fbbf24">"{filterQuery}"</Text>
-        </Box>
-      )}
+        <Text color="#6b7280">{tail}</Text>
+      </Text>
+      <Text color="#6b7280" wrap="truncate">
+        {right}
+      </Text>
     </Box>
   )
 }

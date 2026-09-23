@@ -1,9 +1,8 @@
 #!/usr/bin/env node
-import React from "react"
 import { render } from "ink"
 import { App } from "./App.js"
 
-export function run(initialPort?: number) {
+export function run(initialPort?: number, watch = true) {
   const { unmount, waitUntilExit } = render(
     <App
       onExit={() => {
@@ -11,6 +10,7 @@ export function run(initialPort?: number) {
         process.exit(0)
       }}
       initialPort={initialPort}
+      watch={watch}
     />
   )
 
