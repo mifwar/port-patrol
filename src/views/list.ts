@@ -1,4 +1,4 @@
-import { paint, text, truncate, type Color, type Frame, type Rect } from "tui"
+import { paint, text, truncate, type Color, type Frame, type Rect, type StyleInput } from "tui"
 import type { PortProcess, SortField, SortOrder } from "../types/index.ts"
 import {
   bindColor,
@@ -6,7 +6,6 @@ import {
   fit,
   fitMiddle,
   formatUptime,
-  keyOf,
   portColor,
   whereOf
 } from "../utils/format.ts"
@@ -49,9 +48,12 @@ function drawCell(
   options: { color?: Color; bold?: boolean; dim?: boolean; middle?: boolean; bg?: Color } = {}
 ): number {
   const shown = options.middle ? fitMiddle(value, width) : fit(value, width)
-  const style = { fg: options.color, bg: options.bg, bold: options.bold, dim: options.dim }
-  const next = text(frame, x, y, `${shown} `, style, clip)
-  return next
+  const style: StyleInput = {}
+  if (options.color !== undefined) style.fg = options.color
+  if (options.bg !== undefined) style.bg = options.bg
+  if (options.bold) style.bold = true
+  if (options.dim) style.dim = true
+  return text(frame, x, y, `${shown} `, style, clip)
 }
 
 function drawHeaderRow(
@@ -96,7 +98,15 @@ export function drawTable(
 ): void {
   if (rect.rows <= 0 || rect.columns <= 0) return
 
-  const usersVary = new Set(rows.map((row) => row.user)).size > 1
+  let usersVary = false
+  let firstUser: string | undefined
+  for (let i = 0; i < rows.length; i++) {
+    if (i === 0) firstUser = rows[i].user
+    else if (rows[i].user !== firstUser) {
+      usersVary = true
+      break
+    }
+  }
   const show = visibleColumns(rect.columns, usersVary)
   drawHeaderRow(frame, rect, show, sortField, sortOrder)
 
@@ -202,8 +212,4 @@ export function drawPeek(
       rect
     )
   }
-}
-
-export function rowKey(row: PortProcess): string {
-  return keyOf(row)
 }

@@ -2,6 +2,7 @@
 import { runApp } from "tui"
 import pkg from "../package.json" with { type: "json" }
 import { createPortPatrolApp } from "./app.ts"
+import { KEYMAP } from "./keymap.ts"
 import type { PortProcess } from "./types/index.ts"
 import { scanPorts } from "./utils/process.ts"
 
@@ -12,6 +13,10 @@ interface Args {
   csv: boolean
   watch: boolean
   port?: number
+}
+
+function keyHelp(): string {
+  return KEYMAP.map((binding) => `  ${binding.label.padEnd(12)}${binding.description}`).join("\n")
 }
 
 function showHelp(): void {
@@ -29,10 +34,7 @@ Options:
   -h, --help       Print this help and exit
 
 TUI keys:
-  j/k ↑↓  move        / or f  filter       ⏎  kill process
-  i       details     K       force kill   c  copy project path
-  r       rescan      w       live pause   t  show/hide UDP
-  s/o     sort        ?       help         q  quit
+${keyHelp()}
 `)
 }
 

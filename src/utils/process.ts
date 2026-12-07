@@ -1,4 +1,4 @@
-import { execCommand, type ExecResult } from "./exec.ts"
+import { errorCode, execCommand, type ExecResult } from "./exec.ts"
 import { describeBind, formatUptime } from "./format.ts"
 import type { DetailLine, KillResult, PortProcess, ScanResult } from "../types/index.ts"
 import {
@@ -9,6 +9,7 @@ import {
   parseSsTable,
   parseTaskList,
   summarizeSockets,
+  type ProcMeta,
   type SocketRecord
 } from "./parse.ts"
 
@@ -32,6 +33,30 @@ function shorten(command: string): string {
   return command.length > MAX_COMMAND_LENGTH
     ? `${command.slice(0, MAX_COMMAND_LENGTH - 1)}…`
     : command
+}
+
+/** Merge `ps`/`lsof` metadata into a socket row as one new object. */
+function enrich(
+  row: PortProcess,
+  info: ProcMeta | undefined,
+  directory: string | undefined
+): PortProcess {
+  return {
+    pid: row.pid,
+    ppid: info?.ppid,
+    port: row.port,
+    protocol: row.protocol,
+    state: row.state,
+    addresses: row.addresses,
+    bind: row.bind,
+    processName: row.processName,
+    command: info?.command ? shorten(info.command) : row.command,
+    user: row.user ?? info?.user,
+    cwd: row.cwd ?? directory,
+    elapsed: info?.elapsed,
+    cpu: info?.cpu,
+    mem: info?.mem
+  }
 }
 
 async function scanUnix(): Promise<{
@@ -87,10 +112,9 @@ async function scanWindows(): Promise<{
   if (tcp.missing) return { sockets: [], error: "netstat was not found.", source: "netstat" }
 
   const names = parseTaskList(tasks.stdout)
-  const sockets = [...parseNetstatTable(tcp.stdout), ...parseNetstatTable(udp.stdout)]
-  for (const socket of sockets) {
-    socket.command = names.get(socket.pid) ?? ""
-  }
+  const sockets = [...parseNetstatTable(tcp.stdout), ...parseNetstatTable(udp.stdout)].map(
+    (socket) => ({ ...socket, command: names.get(socket.pid) ?? "" })
+  )
   return { sockets, error: failure(tcp, "netstat"), source: "netstat" }
 }
 
@@ -98,9 +122,12 @@ async function scanWindows(): Promise<{
 export async function scanPorts(): Promise<ScanResult> {
   const started = Date.now()
   const scanned = process.platform === "win32" ? await scanWindows() : await scanUnix()
-  const ports = summarizeSockets(scanned.sockets)
+  const sockets = summarizeSockets(scanned.sockets)
 
-  const pids = [...new Set(ports.map((row) => row.pid).filter((pid) => pid > 0))]
+  const pids = [...new Set(sockets.map((row) => row.pid).filter((pid) => pid > 0))]
+  let meta = new Map<number, ProcMeta>()
+  let cwd = new Map<number, string>()
+
   if (pids.length > 0) {
     const psOutputs = await Promise.all(
       chunk(pids, PID_CHUNK).map((group) =>
@@ -112,38 +139,19 @@ export async function scanPorts(): Promise<ScanResult> {
         ])
       )
     )
-    const meta = new Map(psOutputs.flatMap((output) => [...parsePsTable(output.stdout).entries()]))
+    meta = new Map(psOutputs.flatMap((output) => [...parsePsTable(output.stdout).entries()]))
 
-    const cwd =
-      process.platform === "win32"
-        ? new Map<number, string>()
-        : parseLsofCwd(
-            (
-              await Promise.all(
-                chunk(pids, PID_CHUNK).map((group) =>
-                  execCommand("lsof", ["-a", "-d", "cwd", "-p", group.join(","), "-Fn"])
-                )
-              )
-            )
-              .map((output) => output.stdout)
-              .join("")
-          )
-
-    for (const row of ports) {
-      const info = meta.get(row.pid)
-      if (info) {
-        row.ppid = info.ppid
-        row.user = row.user ?? info.user
-        row.cpu = info.cpu
-        row.mem = info.mem
-        row.elapsed = info.elapsed
-        if (info.command) row.command = shorten(info.command)
-      }
-      const directory = cwd.get(row.pid)
-      if (directory) row.cwd = directory
+    if (process.platform !== "win32") {
+      const outputs = await Promise.all(
+        chunk(pids, PID_CHUNK).map((group) =>
+          execCommand("lsof", ["-a", "-d", "cwd", "-p", group.join(","), "-Fn"])
+        )
+      )
+      cwd = parseLsofCwd(outputs.map((output) => output.stdout).join(""))
     }
   }
 
+  const ports = sockets.map((row) => enrich(row, meta.get(row.pid), cwd.get(row.pid)))
   return {
     ports,
     error: scanned.error,
@@ -169,7 +177,7 @@ export function killProcess(pid: number, force: boolean): KillResult {
     process.kill(pid, force ? "SIGKILL" : "SIGTERM")
     return { success: true }
   } catch (error) {
-    const code = (error as { code?: string }).code
+    const code = errorCode(error)
     if (code === "EPERM") {
       return {
         success: false,

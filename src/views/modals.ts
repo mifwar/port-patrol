@@ -1,7 +1,14 @@
 import { drawBox, paint, text, truncate, type Color, type Frame, type Rect } from "tui"
 import type { DetailLine, PortProcess } from "../types/index.ts"
 import { KEYMAP } from "../keymap.ts"
-import { bindLabel, fit, fitMiddle, formatUptime, portColor } from "../utils/format.ts"
+import {
+  bindLabel,
+  describeBind,
+  fit,
+  fitMiddle,
+  formatUptime,
+  portColor
+} from "../utils/format.ts"
 import { theme } from "../utils/theme.ts"
 import { drawSpans, type Span } from "./draw.ts"
 
@@ -23,8 +30,13 @@ interface Card {
   compact: boolean
 }
 
+/** Short panes drop borders and padding so the keys and content still fit. */
+function isCompact(rect: Rect): boolean {
+  return rect.rows < 13
+}
+
 function card(frame: Frame, rect: Rect, width: number, height: number, color: Color): Card {
-  const compact = rect.rows < 13
+  const compact = isCompact(rect)
   const cardWidth = Math.max(16, Math.min(width, rect.columns - 4))
   const cardHeight = Math.max(1, Math.min(height, rect.rows))
   const x = rect.x + Math.floor((rect.columns - cardWidth) / 2)
@@ -59,11 +71,6 @@ function drawFooter(frame: Frame, inner: Rect, y: number, left: string, counter:
   }
 }
 
-export function killModalHeight(row: PortProcess, canSignal: boolean): number {
-  const info = 2 + (row.command ? 1 : 0) + (canSignal ? 0 : 1)
-  return info + 8
-}
-
 export function drawKillModal(
   frame: Frame,
   rect: Rect,
@@ -72,7 +79,7 @@ export function drawKillModal(
   force: boolean
 ): void {
   const infoCount = 2 + (row.command ? 1 : 0) + (canSignal ? 0 : 1)
-  const compact = rect.rows < 13
+  const compact = isCompact(rect)
   const height = Math.min(rect.rows, compact ? infoCount + 4 : infoCount + 8)
   const layout = card(frame, rect, MODAL_MAX_WIDTH, height, theme.brand)
 
@@ -92,7 +99,7 @@ export function drawKillModal(
   let y = inner.y + (layout.compact ? 1 : 2)
   const info: Array<[string, string, boolean]> = [
     ["Owner", row.user ?? "unknown", false],
-    ["Bound", bindLabel(row), false]
+    ["Bound", describeBind(row), false]
   ]
   if (row.command) info.push(["Command", row.command, true])
 
@@ -130,17 +137,12 @@ export function drawKillModal(
   ])
 }
 
-export interface HelpState {
-  offset: number
-}
-
 /** Full keybinding and color reference. Returns the last allowed scroll offset. */
-export function drawHelpModal(frame: Frame, rect: Rect, state: HelpState): number {
-  const compact = rect.rows < 13
+export function drawHelpModal(frame: Frame, rect: Rect, scrollOffset: number): number {
+  const compact = isCompact(rect)
   const bodyRows = Math.max(1, rect.rows - (compact ? 3 : 8))
   const maxOffset = Math.max(0, HELP_LINES - bodyRows)
-  const offset = Math.max(0, Math.min(state.offset, maxOffset))
-  state.offset = offset
+  const offset = Math.max(0, Math.min(scrollOffset, maxOffset))
 
   const height = Math.min(rect.rows, bodyRows + (compact ? 3 : 8))
   const layout = card(frame, rect, MODAL_MAX_WIDTH, height, theme.blue)
@@ -188,7 +190,7 @@ export function drawDetailsModal(
   loading: boolean,
   offset: number
 ): number {
-  const compact = rect.rows < 13
+  const compact = isCompact(rect)
   const available = Math.max(1, rect.rows - (compact ? 3 : 8))
   // A details card is as tall as its content, not the whole body area.
   const bodyRows = Math.max(1, Math.min(details.length || 1, available))

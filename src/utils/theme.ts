@@ -3,7 +3,6 @@ export const theme = {
   bg: "#0f172a",
   panel: "#111827",
   border: "#27272a",
-  divider: "#1f2937",
   selection: "#1e293b",
 
   text: "#e5e7eb",

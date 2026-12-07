@@ -1,4 +1,5 @@
 import type { PortProcess } from "../types/index.ts"
+import { theme } from "./theme.ts"
 
 export function homePath(path: string): string {
   const home = process.env.HOME || process.env.USERPROFILE || ""
@@ -26,9 +27,9 @@ export function formatUptime(etime?: string): string {
 }
 
 export function portColor(port: number): `#${string}` {
-  if (port < 1024) return "#f87171"
-  if (port < 10000) return "#fbbf24"
-  return "#22c55e"
+  if (port < 1024) return theme.portSystem
+  if (port < 10000) return theme.portRegistered
+  return theme.portDynamic
 }
 
 /** Newest row, matching row: "0.4s ago". */
@@ -51,9 +52,9 @@ export function bindLabel(row: PortProcess): string {
 }
 
 export function bindColor(row: PortProcess): `#${string}` {
-  if (row.bind === "any") return "#fbbf24"
-  if (row.bind === "loopback") return "#6b7280"
-  return "#9ca3af"
+  if (row.bind === "any") return theme.amber
+  if (row.bind === "loopback") return theme.overlay
+  return theme.subtext
 }
 
 /** What to show in the WHERE column: project directory first, command otherwise. */

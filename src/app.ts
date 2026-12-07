@@ -1,23 +1,30 @@
 import { paint, type Frame, type Key } from "tui"
 import { commandFor, editLine, keyName } from "./keymap.ts"
+import {
+  clampOffset,
+  countUdp,
+  nextSortField,
+  sanitize,
+  selectedIndex,
+  visibleRows
+} from "./rows.ts"
 import type {
   DetailLine,
+  KillResult,
   PortProcess,
   ScanResult,
   SortField,
   SortOrder,
   ViewMode
 } from "./types/index.ts"
-import { fuzzySearch } from "./utils/filter.ts"
 import { formatAge, keyOf, whereOf } from "./utils/format.ts"
 import { getProcessDetails, killProcess, scanPorts } from "./utils/process.ts"
 import { theme } from "./utils/theme.ts"
-import { drawDivider } from "./views/draw.ts"
 import { drawHeader, drawSearchInput, drawStatusBar, drawTooSmall } from "./views/chrome.ts"
+import { drawDivider } from "./views/draw.ts"
+import { computeLayout } from "./views/layout.ts"
 import { drawPeek, drawTable } from "./views/list.ts"
-import { drawDetailsModal, drawHelpModal, drawKillModal, type HelpState } from "./views/modals.ts"
-
-const SORT_FIELDS: SortField[] = ["port", "pid", "name"]
+import { drawDetailsModal, drawHelpModal, drawKillModal } from "./views/modals.ts"
 
 interface Message {
   text: string
@@ -46,7 +53,7 @@ interface State {
   detailsTarget: PortProcess | null
   details: { lines: DetailLine[]; loading: boolean }
   detailsOffset: number
-  help: HelpState
+  helpOffset: number
   helpMax: number
   detailsMax: number
   now: number
@@ -54,7 +61,7 @@ interface State {
 
 export interface AppDeps {
   scanPorts?: () => Promise<ScanResult>
-  killProcess?: (pid: number, force: boolean) => ReturnType<typeof killProcess>
+  killProcess?: (pid: number, force: boolean) => KillResult
   getProcessDetails?: (row: PortProcess) => Promise<DetailLine[]>
   refreshMs?: number
   toastMs?: number
@@ -67,34 +74,6 @@ export interface AppController {
   start: () => Promise<void>
   dispose: () => void
   getState: () => Readonly<State>
-}
-
-/** Filter queries are typed or pasted: keep them single-line and short. */
-function sanitize(input: string): string {
-  return input
-    .replace(/[\r\n\t]+/g, " ")
-    .replace(/\s{2,}/g, " ")
-    .slice(0, 64)
-}
-
-function sortRows(rows: PortProcess[], field: SortField, order: SortOrder): PortProcess[] {
-  const direction = order === "asc" ? 1 : -1
-  return [...rows].sort((a, b) => {
-    const compare =
-      field === "port"
-        ? a.port - b.port
-        : field === "pid"
-          ? a.pid - b.pid
-          : a.processName.localeCompare(b.processName)
-    return compare * direction || a.port - b.port
-  })
-}
-
-function clampOffset(offset: number, index: number, maxVisible: number, length: number): number {
-  const maxOffset = Math.max(0, length - maxVisible)
-  if (index < offset) return Math.min(index, maxOffset)
-  if (index >= offset + maxVisible) return Math.min(index - maxVisible + 1, maxOffset)
-  return Math.min(offset, maxOffset)
 }
 
 function currentUser(): string | undefined {
@@ -129,7 +108,7 @@ export function createPortPatrolApp(
     detailsTarget: null,
     details: { lines: [], loading: false },
     detailsOffset: 0,
-    help: { offset: 0 },
+    helpOffset: 0,
     helpMax: 0,
     detailsMax: 0,
     now: Date.now()
@@ -141,57 +120,49 @@ export function createPortPatrolApp(
   let liveTimer: ReturnType<typeof setInterval> | null = null
   let detailsRequest = 0
   let listHeight = 1
+  let disposed = false
+
+  // Every delayed callback goes through here, so dispose() can cancel all of them.
+  const pending = new Set<ReturnType<typeof setTimeout>>()
+  function later(ms: number, run: () => void): ReturnType<typeof setTimeout> {
+    const timer = setTimeout(() => {
+      pending.delete(timer)
+      run()
+    }, ms)
+    pending.add(timer)
+    return timer
+  }
 
   function redraw(): void {
-    redrawFn()
+    if (!disposed) redrawFn()
   }
 
   function showMessage(text: string, type: Message["type"] = "info"): void {
-    if (toastTimer !== null) clearTimeout(toastTimer)
+    if (toastTimer !== null) {
+      clearTimeout(toastTimer)
+      pending.delete(toastTimer)
+    }
     state.message = { text, type }
     redraw()
-    toastTimer = setTimeout(() => {
+    toastTimer = later(toastMs, () => {
       toastTimer = null
       state.message = null
       redraw()
-    }, toastMs)
+    })
   }
 
-  function allRows(): PortProcess[] {
-    return state.scan?.ports ?? []
+  function rowsNow(): PortProcess[] {
+    return visibleRows(
+      state.scan?.ports ?? [],
+      state.search,
+      state.showUdp,
+      state.sortField,
+      state.sortOrder
+    )
   }
 
-  function poolRows(): PortProcess[] {
-    const all = allRows()
-    return state.showUdp ? all : all.filter((row) => row.protocol !== "UDP")
-  }
-
-  function computeRows(): PortProcess[] {
-    const pool = poolRows()
-    const query = state.search.trim()
-    let result = pool
-    if (query) {
-      // Exact substring matches first; fuzzy only as a fallback for typos, so
-      // "postgre" does not pull in loose matches like "replicatord".
-      const needle = query.toLowerCase()
-      const direct = pool.filter(
-        (row) =>
-          String(row.port).includes(needle) ||
-          [row.processName, row.command, row.cwd, row.user].some((value) =>
-            value?.toLowerCase().includes(needle)
-          )
-      )
-      result = direct.length > 0 ? direct : fuzzySearch(pool, query)
-    }
-    return sortRows(result, state.sortField, state.sortOrder)
-  }
-
-  function selectedIndex(rows: readonly PortProcess[]): number {
-    if (state.selectedKey) {
-      const found = rows.findIndex((row) => keyOf(row) === state.selectedKey)
-      if (found >= 0) return found
-    }
-    return Math.min(state.cursor, Math.max(0, rows.length - 1))
+  function indexNow(rows: readonly PortProcess[]): number {
+    return selectedIndex(rows, state.selectedKey, state.cursor)
   }
 
   function select(index: number, rows: readonly PortProcess[]): void {
@@ -200,37 +171,6 @@ export function createPortPatrolApp(
     state.selectedKey = rows[next] ? keyOf(rows[next]) : null
     state.scroll = clampOffset(state.scroll, next, listHeight, rows.length)
     redraw()
-  }
-
-  async function refresh(): Promise<void> {
-    if (state.scanning) return
-    state.scanning = true
-    redraw()
-    try {
-      const result = await scanFn()
-      state.scan = result
-      state.now = Date.now()
-      // A dialog whose process is gone must not leave the list input disabled.
-      if (
-        state.mode === "kill" &&
-        state.killTarget &&
-        !result.ports.some((row) => keyOf(row) === keyOf(state.killTarget!.row))
-      ) {
-        state.killTarget = null
-        state.mode = "list"
-      }
-      if (
-        state.mode === "details" &&
-        state.detailsTarget &&
-        !result.ports.some((row) => keyOf(row) === keyOf(state.detailsTarget!))
-      ) {
-        state.detailsTarget = null
-        state.mode = "list"
-      }
-    } finally {
-      state.scanning = false
-      redraw()
-    }
   }
 
   function isRoot(): boolean {
@@ -242,6 +182,47 @@ export function createPortPatrolApp(
     return isRoot() || !row.user || !user || row.user === user
   }
 
+  async function refresh(): Promise<void> {
+    if (state.scanning) return
+    state.scanning = true
+    redraw()
+    try {
+      const result = await scanFn()
+      if (disposed) return
+      state.scan = result
+      state.now = Date.now()
+
+      const rows = rowsNow()
+      if (!state.selectedKey && rows.length > 0) {
+        state.selectedKey = keyOf(rows[Math.min(state.cursor, rows.length - 1)])
+      }
+
+      // A dialog whose process is gone must not leave the list input disabled.
+      const killTarget = state.killTarget
+      if (
+        state.mode === "kill" &&
+        killTarget &&
+        !result.ports.some((row) => keyOf(row) === keyOf(killTarget.row))
+      ) {
+        state.killTarget = null
+        state.mode = "list"
+      }
+
+      const detailsTarget = state.detailsTarget
+      if (
+        state.mode === "details" &&
+        detailsTarget &&
+        !result.ports.some((row) => keyOf(row) === keyOf(detailsTarget))
+      ) {
+        state.detailsTarget = null
+        state.mode = "list"
+      }
+    } finally {
+      state.scanning = false
+      redraw()
+    }
+  }
+
   function openDetails(row: PortProcess): void {
     const request = ++detailsRequest
     state.detailsTarget = row
@@ -249,11 +230,21 @@ export function createPortPatrolApp(
     state.detailsOffset = 0
     state.mode = "details"
     redraw()
-    void detailsFn(row).then((lines) => {
-      if (detailsRequest !== request) return
-      state.details = { lines, loading: false }
-      redraw()
-    })
+
+    void detailsFn(row)
+      .then((lines) => {
+        if (detailsRequest !== request) return
+        state.details = { lines, loading: false }
+        redraw()
+      })
+      .catch((error) => {
+        if (detailsRequest !== request) return
+        state.details = { lines: [], loading: false }
+        showMessage(
+          `Details unavailable: ${error instanceof Error ? error.message : String(error)}`,
+          "error"
+        )
+      })
   }
 
   function confirmKill(force: boolean): void {
@@ -271,16 +262,17 @@ export function createPortPatrolApp(
         `Sent ${force ? "SIGKILL" : "SIGTERM"} to ${target.processName} (pid ${target.pid}) — port ${target.port}`,
         "success"
       )
-      setTimeout(() => void refresh(), 400)
+      later(400, () => void refresh())
     } else {
       showMessage(result.error ?? "Failed to kill process", "error")
-      if (result.hint) setTimeout(() => showMessage(result.hint!, "info"), toastMs)
+      const hint = result.hint
+      if (hint) later(toastMs, () => showMessage(hint, "info"))
     }
   }
 
   function copySelected(frame: Frame): void {
-    const rows = computeRows()
-    const row = rows[selectedIndex(rows)]
+    const rows = rowsNow()
+    const row = rows[indexNow(rows)]
     if (!row) return
     const text = whereOf(row)
     frame.copy(text)
@@ -301,13 +293,13 @@ export function createPortPatrolApp(
       redraw()
       return true
     }
-    const rows = computeRows()
+    const rows = rowsNow()
     if (name === "down" || name === "ctrl-n") {
-      select(selectedIndex(rows) + 1, rows)
+      select(indexNow(rows) + 1, rows)
       return true
     }
     if (name === "up" || name === "ctrl-p") {
-      select(selectedIndex(rows) - 1, rows)
+      select(indexNow(rows) - 1, rows)
       return true
     }
     const value = editLine(state.search, key)
@@ -346,10 +338,10 @@ export function createPortPatrolApp(
       return true
     }
     if (name === "j" || name === "down") {
-      state.help.offset = Math.min(state.help.offset + 1, state.helpMax)
+      state.helpOffset = Math.min(state.helpOffset + 1, state.helpMax)
       redraw()
     } else if (name === "k" || name === "up") {
-      state.help.offset = Math.max(0, state.help.offset - 1)
+      state.helpOffset = Math.max(0, Math.min(state.helpOffset - 1, state.helpMax))
       redraw()
     }
     return true
@@ -374,8 +366,8 @@ export function createPortPatrolApp(
   }
 
   function listKey(key: Key, frame: Frame): boolean {
-    const rows = computeRows()
-    const index = selectedIndex(rows)
+    const rows = rowsNow()
+    const index = indexNow(rows)
     const selected = rows[index]
 
     if (key.name === "paste") {
@@ -435,24 +427,22 @@ export function createPortPatrolApp(
         showMessage(state.live ? "Live refresh on" : "Live refresh paused")
         break
       case "toggleUdp": {
-        const udp = allRows().filter((row) => row.protocol === "UDP").length
+        const hidden = countUdp(state.scan?.ports ?? [])
         state.showUdp = !state.showUdp
         state.scroll = 0
-        showMessage(state.showUdp ? "Showing UDP ports" : `Hiding ${udp} UDP ports`)
+        showMessage(state.showUdp ? "Showing UDP ports" : `Hiding ${hidden} UDP ports`)
         break
       }
-      case "sortField": {
-        const at = SORT_FIELDS.indexOf(state.sortField)
-        state.sortField = SORT_FIELDS[(at + 1) % SORT_FIELDS.length]
+      case "sortField":
+        state.sortField = nextSortField(state.sortField)
         showMessage(`Sorting by ${state.sortField}`)
         break
-      }
       case "sortOrder":
         state.sortOrder = state.sortOrder === "asc" ? "desc" : "asc"
         showMessage(`Sort ${state.sortOrder}`)
         break
       case "help":
-        state.help.offset = 0
+        state.helpOffset = 0
         state.mode = "help"
         redraw()
         break
@@ -486,84 +476,51 @@ export function createPortPatrolApp(
 
     const searching = state.mode === "search" || state.search.length > 0
     const modal = state.mode === "kill" || state.mode === "help" || state.mode === "details"
-    const showPeek = !modal && rect.rows >= 14
-    const rows = computeRows()
-    const all = allRows()
-
-    // A live refresh can remove or reorder rows; keep the selection on the same process.
-    if (
-      rows.length > 0 &&
-      (!state.selectedKey || !rows.some((row) => keyOf(row) === state.selectedKey))
-    ) {
-      state.selectedKey = keyOf(rows[Math.min(state.cursor, rows.length - 1)])
-    }
-    const index = selectedIndex(rows)
-
-    const headerRect = { x: 0, y: 0, columns: rect.columns, rows: 1 }
-    const dividerRect = { x: 0, y: 1, columns: rect.columns, rows: 1 }
-    const searchRect = { x: 0, y: 2, columns: rect.columns, rows: 1 }
-    const bodyTop = 2 + (searching ? 1 : 0)
-    const statusY = rect.rows - 1
-    const statusDividerY = rect.rows - 2
-    const peekY = statusDividerY - 1
-    const bodyBottom = statusDividerY - (showPeek ? 1 : 0)
-    const bodyRect = {
-      x: 0,
-      y: bodyTop,
-      columns: rect.columns,
-      rows: Math.max(0, bodyBottom - bodyTop)
-    }
-
-    const hints =
-      rect.columns >= 104
-        ? "↑↓ move · / filter · ⏎ kill · i details · c copy · r rescan · w live · t udp · s sort · ? help · q quit"
-        : rect.columns >= 72
-          ? "↑↓ · / filter · ⏎ kill · i details · ? help · q quit"
-          : "↑↓ · / · ⏎ · ? · q"
+    const layout = computeLayout(rect, searching, modal)
+    const rows = rowsNow()
+    const all = state.scan?.ports ?? []
+    const index = indexNow(rows)
 
     drawHeader(
       frame,
-      headerRect,
+      layout.header,
       rows.length,
       all.length,
       state.live,
       state.scanning,
       state.scan ? formatAge(state.scan.scannedAt, state.now) : "…"
     )
-    drawDivider(frame, dividerRect, theme.border)
-
-    if (searching) drawSearchInput(frame, searchRect, state.search, rows.length)
+    drawDivider(frame, layout.divider, theme.border)
+    if (layout.search) drawSearchInput(frame, layout.search, state.search, rows.length)
 
     if (state.mode === "kill" && state.killTarget) {
       drawKillModal(
         frame,
-        bodyRect,
+        layout.body,
         state.killTarget.row,
         canSignal(state.killTarget.row),
         state.killTarget.force
       )
     } else if (state.mode === "help") {
-      state.helpMax = drawHelpModal(frame, bodyRect, state.help)
+      state.helpMax = drawHelpModal(frame, layout.body, state.helpOffset)
     } else if (state.mode === "details" && state.detailsTarget) {
       state.detailsMax = drawDetailsModal(
         frame,
-        bodyRect,
+        layout.body,
         state.detailsTarget,
         state.details.lines,
         state.details.loading,
         state.detailsOffset
       )
     } else {
-      listHeight = Math.max(1, bodyRect.rows - 1)
+      listHeight = layout.listHeight
       state.scroll = clampOffset(state.scroll, index, listHeight, rows.length)
       const udpHidden =
-        state.search.trim() && rows.length === 0 && !state.showUdp
-          ? all.filter((row) => row.protocol === "UDP").length
-          : 0
+        state.search.trim() && rows.length === 0 && !state.showUdp ? countUdp(all) : 0
 
       drawTable(
         frame,
-        bodyRect,
+        layout.body,
         rows,
         index,
         state.scroll,
@@ -572,20 +529,21 @@ export function createPortPatrolApp(
         state.sortOrder,
         udpHidden
       )
-      if (showPeek) {
+
+      if (layout.peek) {
         const scrollHint =
           rows.length > listHeight
             ? `${state.scroll > 0 ? `↑${state.scroll} ` : ""}${state.scroll + listHeight < rows.length ? `↓${rows.length - state.scroll - listHeight} ` : ""}${index + 1}/${rows.length}`
             : ""
-        drawPeek(frame, { x: 0, y: peekY, columns: rect.columns, rows: 1 }, rows[index], scrollHint)
+        drawPeek(frame, layout.peek, rows[index], scrollHint)
       }
     }
 
-    drawDivider(frame, { x: 0, y: statusDividerY, columns: rect.columns, rows: 1 }, theme.border)
+    drawDivider(frame, layout.statusDivider, theme.border)
     drawStatusBar(
       frame,
-      { x: 0, y: statusY, columns: rect.columns, rows: 1 },
-      hints,
+      layout.status,
+      hintsFor(rect.columns),
       state.scan?.error ?? state.message?.text ?? null,
       state.scan?.error ? "error" : (state.message?.type ?? "info")
     )
@@ -605,8 +563,11 @@ export function createPortPatrolApp(
       }, refreshMs)
     },
     dispose() {
+      disposed = true
       if (toastTimer !== null) clearTimeout(toastTimer)
       if (liveTimer !== null) clearInterval(liveTimer)
+      for (const timer of pending) clearTimeout(timer)
+      pending.clear()
       toastTimer = null
       liveTimer = null
     },
@@ -614,4 +575,12 @@ export function createPortPatrolApp(
       return state
     }
   }
+}
+
+function hintsFor(columns: number): string {
+  if (columns >= 104) {
+    return "↑↓ move · / filter · ⏎ kill · i details · c copy · r rescan · w live · t udp · s sort · ? help · q quit"
+  }
+  if (columns >= 72) return "↑↓ · / filter · ⏎ kill · i details · ? help · q quit"
+  return "↑↓ · / · ⏎ · ? · q"
 }
