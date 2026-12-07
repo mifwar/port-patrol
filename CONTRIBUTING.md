@@ -9,41 +9,35 @@ Thanks for your interest in contributing! Here's how you can help.
 git clone https://github.com/mifwar/port-patrol.git
 cd port-patrol
 
-# Install dependencies
+# Install dependencies (Node.js >= 24)
 npm install
 
-# Run in development
+# Run from source
 npm run dev
 
-# Build
-npm run build
+# Tests (parsers + headless TUI)
+npm test
 
-# Run built version
-node dist/cli.js
+# Typecheck
+npm run typecheck
+
+# Build a native binary
+npm run build
+./dist/port-patrol
 ```
+
+The TUI is tested without a terminal: `src/app.test.ts` drives the app with
+`createTestApp` and reads the rendered screen, so add a case there for any new
+key, dialog or layout behavior.
 
 ## Pull Request Guidelines
 
 1. Fork the repo and create your branch from `main`
-2. Test your changes locally with `npm run build`
+2. Test your changes locally with `npm test` and `npm run build`
 3. Run `npm run format` before committing
 4. Submit a PR with a clear description
 
 ## Ideas for Contributions
 
-- [ ] More filtering and sorting options
-- [ ] Better Windows process metadata
-- [ ] Export results to JSON/CSV
-- [ ] Additional port color themes
-- [ ] Mouse support
-
-## Code Style
-
-- Use TypeScript
-- Follow existing patterns in the codebase
-- Keep components small and focused
-- Use `.js` extensions in imports (for ESM compatibility)
-
-## Questions?
-
-Open an issue if you have questions or need help!
+Check the [open issues](https://github.com/mifwar/port-patrol/issues) — good
+first issues are labeled as such.
