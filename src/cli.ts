@@ -1,20 +1,17 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs"
-import { parseArgs } from "node:util"
-import { dirname, join } from "node:path"
-import { fileURLToPath } from "node:url"
-import { run } from "./index.js"
-import { scanPorts } from "./utils/process.js"
-import type { PortProcess } from "./types/index.js"
+import { runApp } from "tui"
+import pkg from "../package.json" with { type: "json" }
+import { createPortPatrolApp } from "./app.ts"
+import type { PortProcess } from "./types/index.ts"
+import { scanPorts } from "./utils/process.ts"
 
-const __dirname = dirname(fileURLToPath(import.meta.url))
-
-function getVersion(): string {
-  try {
-    return JSON.parse(readFileSync(join(__dirname, "..", "package.json"), "utf-8")).version
-  } catch {
-    return "unknown"
-  }
+interface Args {
+  help: boolean
+  version: boolean
+  json: boolean
+  csv: boolean
+  watch: boolean
+  port?: number
 }
 
 function showHelp(): void {
@@ -37,6 +34,42 @@ TUI keys:
   r       rescan      w       live pause   t  show/hide UDP
   s/o     sort        ?       help         q  quit
 `)
+}
+
+function parseArgs(argv: readonly string[]): Args {
+  const args: Args = { help: false, version: false, json: false, csv: false, watch: true }
+  let positional: string | undefined
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]
+    if (arg === "--help" || arg === "-h") {
+      args.help = true
+    } else if (arg === "--version" || arg === "-v") {
+      args.version = true
+    } else if (arg === "--json") {
+      args.json = true
+    } else if (arg === "--csv") {
+      args.csv = true
+    } else if (arg === "--no-watch") {
+      args.watch = false
+    } else if (arg === "--watch") {
+      args.watch = true
+    } else if (arg === "--port" || arg === "-p") {
+      if (i + 1 < argv.length) {
+        positional = argv[++i]
+      }
+    } else if (arg.startsWith("--port=")) {
+      positional = arg.slice("--port=".length)
+    } else if (!arg.startsWith("-") && positional === undefined) {
+      positional = arg
+    }
+  }
+
+  if (positional !== undefined && /^\d+$/.test(positional)) {
+    const port = Number(positional)
+    if (Number.isInteger(port) && port > 0) args.port = port
+  }
+  return args
 }
 
 function toCsv(rows: PortProcess[]): string {
@@ -75,36 +108,21 @@ function toCsv(rows: PortProcess[]): string {
 }
 
 async function main(): Promise<void> {
-  const { values, positionals } = parseArgs({
-    options: {
-      port: { type: "string", short: "p" },
-      json: { type: "boolean" },
-      csv: { type: "boolean" },
-      watch: { type: "boolean", default: true },
-      "no-watch": { type: "boolean" },
-      version: { type: "boolean", short: "v" },
-      help: { type: "boolean", short: "h" }
-    },
-    allowPositionals: true
-  })
+  const args = parseArgs(process.argv.slice(2))
 
-  if (values.version) {
-    console.log(getVersion())
+  if (args.version) {
+    console.log(pkg.version)
     return
   }
-  if (values.help) {
+  if (args.help) {
     showHelp()
     return
   }
 
-  const positionalPort = positionals.find((arg) => /^\d+$/.test(arg))
-  const parsedPort = Number(values.port ?? positionalPort)
-  const initialPort = Number.isInteger(parsedPort) && parsedPort > 0 ? parsedPort : undefined
-
-  if (values.json || values.csv) {
+  if (args.json || args.csv) {
     const result = await scanPorts()
     if (result.error) console.error(result.error)
-    if (values.json) {
+    if (args.json) {
       console.log(JSON.stringify({ error: result.error, ports: result.ports }, null, 2))
     } else {
       console.log(toCsv(result.ports))
@@ -113,7 +131,24 @@ async function main(): Promise<void> {
     return
   }
 
-  run(initialPort, values.watch && !values["no-watch"])
+  const controller = createPortPatrolApp(args.port, args.watch)
+  const app = runApp({
+    view: controller.view,
+    keys: controller.keys,
+    onSignal: () => {
+      controller.dispose()
+    }
+  })
+
+  controller.bind(
+    () => app.redraw(),
+    (code = 0) => {
+      controller.dispose()
+      app.exit(code)
+    }
+  )
+
+  void controller.start()
 }
 
 void main()

@@ -1,4 +1,4 @@
-import type { BindScope, PortProcess } from "../types/index.js"
+import type { BindScope, PortProcess } from "../types/index.ts"
 
 /**
  * Pure parsers for the platform tools we shell out to. Kept separate from

@@ -1,18 +1,15 @@
 # Port Patrol
 
-[![npm](https://img.shields.io/npm/v/port-patrol)](https://www.npmjs.com/package/port-patrol)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Node.js](https://img.shields.io/badge/Node.js-18+-339933?logo=node.js&logoColor=white)](https://nodejs.org)
-
 A terminal UI to inspect listening ports and terminate the owning process.
 
-Built with [Ink](https://github.com/vadimdemedes/ink) + [React](https://react.dev).
+Compiled with [`tui`](https://tui-sdk.dev) + [`scriptc`](https://scriptc.dev) to a
+standalone native executable: ~1.9 MB, ~6 ms startup, no Node.js runtime.
 
 ![Port Patrol - Main view](./assets/port-patrol.png)
 
 ## Features
 
-- **Live view** - refreshes every 2s and keeps your selection on the same
+- **Live view** — refreshes every 2s and keeps your selection on the same
   process, so you can watch a dev server start and stop (`w` pauses it)
 - **One line per port** with protocol, bind scope (`localhost` vs `*`), pid,
   process, user and the project directory when it can be resolved
@@ -29,31 +26,39 @@ Built with [Ink](https://github.com/vadimdemedes/ink) + [React](https://react.de
 
 ## Installation
 
-```bash
-# Run directly
-npx port-patrol
+### Prebuilt native binary (recommended — no Node / nvm required)
 
-# Or install globally
-npm install -g port-patrol
-pp
+Downloads a standalone binary for macOS or Linux into `~/.local/bin/pp`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mifwar/port-patrol/main/install.sh | sh
 ```
+
+### Build from source
+
+Requires Node.js >= 24 and a C/LLVM linker (`clang`, preinstalled via Xcode CLT
+on macOS) at build time:
+
+```sh
+git clone https://github.com/mifwar/port-patrol.git
+cd port-patrol
+npm ci
+npm run install:bin
+```
+
+To build locally without installing, `npm run build` writes `dist/port-patrol`.
 
 ## Usage
 
-```bash
-# Open TUI
-pp
-
-# Start filtered to a port
-pp 3000
+```sh
+pp                 # open the TUI
+pp 3000            # start filtered to a port
 pp -p 3000
+pp --no-watch      # start with live refresh paused
 
 # Scripting
 pp --json | jq '.ports[] | select(.port == 3000)'
 pp --csv > ports.csv
-
-# Watch without the auto-refresh
-pp --no-watch
 ```
 
 ### Keyboard Shortcuts
@@ -91,9 +96,9 @@ back to the list (the filter stays applied), `Esc` to clear it.
 
 ### Port Colors
 
-- **Red** - System ports (< 1024) - usually need sudo to bind
-- **Yellow** - Registered ports (< 10000)
-- **Green** - Dynamic/private ports (>= 10000)
+- **Red** — System ports (< 1024) — usually need sudo to bind
+- **Yellow** — Registered ports (< 10000)
+- **Green** — Dynamic/private ports (>= 10000)
 
 UDP sockets are included when they hold a port; connected UDP sockets (e.g. a
 QUIC connection whose remote port happens to be 443) are not listening services
@@ -103,18 +108,17 @@ and are filtered out. Press `t` to hide UDP entirely.
 
 ```bash
 npm install
-npm run dev
+npm run dev          # run from source under Node 24
 
-# Tests (parsers for lsof/ps/ss/netstat output)
-npm test
-
-# Layout check without a terminal: renders the TUI against a fake TTY
-npm run preview -- 80 24 ""      # columns rows keys
-npm run preview -- 120 30 "i"    # open the details dialog
-
-# Build
-npm run build
+npm test             # parser + headless TUI tests
+npm run typecheck
+npm run coverage     # scriptc: how much compiles statically
+npm run build        # dist/port-patrol
 ```
+
+The TUI is a whole-screen `view(frame)` function: state changes call `redraw()`
+and the next frame repaints from scratch. `src/app.test.ts` drives it through
+`createTestApp`, so keys, dialogs and filtering are tested without a terminal.
 
 ## License
 

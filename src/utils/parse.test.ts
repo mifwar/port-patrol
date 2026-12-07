@@ -9,7 +9,7 @@ import {
   parseSsTable,
   parseTaskList,
   summarizeSockets
-} from "./parse.js"
+} from "./parse.ts"
 
 test("parseEndpoint handles ipv4, ipv6, wildcard and connected sockets", () => {
   assert.deepEqual(parseEndpoint("*:3000"), { address: "any", port: 3000, connected: false })

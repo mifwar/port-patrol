@@ -1,6 +1,6 @@
 {
   "name": "port-patrol",
-  "version": "1.0.1",
+  "version": "2.0.0",
   "description": "TUI to inspect listening ports and terminate the owning process.",
   "type": "module",
   "license": "MIT",
@@ -20,39 +20,41 @@
     "network",
     "process",
     "cli",
-    "ink"
+    "native",
+    "scriptc"
   ],
   "bin": {
-    "port-patrol": "dist/cli.js",
-    "pp": "dist/cli.js"
+    "port-patrol": "dist/port-patrol",
+    "pp": "dist/port-patrol"
   },
   "files": [
     "dist",
     "README.md"
   ],
   "scripts": {
-    "dev": "npx tsx src/cli.ts",
-    "build": "tsc -p tsconfig.build.json",
-    "postbuild": "chmod +x dist/cli.js",
-    "test": "tsx --test src/**/*.test.ts",
-    "preview": "tsx scripts/preview.tsx",
-    "prepublishOnly": "npm run build",
+    "dev": "node src/cli.ts",
+    "build": "scriptc build src/cli.ts -o dist/port-patrol",
+    "build:dev": "scriptc build src/cli.ts --optimization dev -o dist/port-patrol",
+    "install:bin": "scriptc build src/cli.ts -o \"$HOME/.local/bin/pp\"",
+    "coverage": "scriptc coverage src/cli.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test src/*.test.ts src/**/*.test.ts",
     "format": "prettier . --write",
     "format:check": "prettier . --check"
   },
   "dependencies": {
-    "fuse.js": "^7.0.0",
-    "ink": "^5.1.0",
-    "react": "^18.3.1"
+    "tui": "^0.3.0"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
-    "@types/react": "^18.3.0",
+    "@types/node": "^24.0.0",
     "prettier": "^3.3.3",
-    "tsx": "^4.19.0",
+    "scriptc": "^0.5.1",
     "typescript": "^5.7.0"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=24.0.0"
+  },
+  "allowScripts": {
+    "scriptc@0.5.1": true
   }
 }

@@ -1,4 +1,4 @@
-import type { PortProcess } from "../types/index.js"
+import type { PortProcess } from "../types/index.ts"
 
 export function homePath(path: string): string {
   const home = process.env.HOME || process.env.USERPROFILE || ""
@@ -25,7 +25,7 @@ export function formatUptime(etime?: string): string {
   return `${seconds}s`
 }
 
-export function portColor(port: number): string {
+export function portColor(port: number): `#${string}` {
   if (port < 1024) return "#f87171"
   if (port < 10000) return "#fbbf24"
   return "#22c55e"
@@ -40,7 +40,7 @@ export function formatAge(scannedAt: number, now: number): string {
 }
 
 /** Compact bind scope for the ADDR column. */
-export function bindLabel(row: Pick<PortProcess, "bind" | "addresses">): string {
+export function bindLabel(row: PortProcess): string {
   if (row.bind === "any") return "*"
   if (row.bind === "loopback") {
     const hasV4 = row.addresses.some((address) => address.startsWith("127."))
@@ -50,7 +50,7 @@ export function bindLabel(row: Pick<PortProcess, "bind" | "addresses">): string 
   return row.addresses[0] ?? "?"
 }
 
-export function bindColor(row: Pick<PortProcess, "bind">): string {
+export function bindColor(row: PortProcess): `#${string}` {
   if (row.bind === "any") return "#fbbf24"
   if (row.bind === "loopback") return "#6b7280"
   return "#9ca3af"
@@ -78,7 +78,7 @@ export function fitMiddle(text: string, width: number): string {
 }
 
 /** Human readable bind scope: address list plus whether it is public. */
-export function describeBind(row: Pick<PortProcess, "bind" | "addresses">): string {
+export function describeBind(row: PortProcess): string {
   const scope =
     row.bind === "any"
       ? "all interfaces"
