@@ -18,9 +18,16 @@ import type {
   ViewMode
 } from "./types/index.ts"
 import { formatAge, keyOf, whereOf } from "./utils/format.ts"
+import { localUrl, openUrl, probeHttp, type HttpProbe } from "./utils/net.ts"
 import { getProcessDetails, killProcess, scanPorts } from "./utils/process.ts"
 import { theme } from "./utils/theme.ts"
-import { drawHeader, drawSearchInput, drawStatusBar, drawTooSmall } from "./views/chrome.ts"
+import {
+  drawHeader,
+  drawSearchInput,
+  drawStatusBar,
+  drawTooSmall,
+  type KeyHint
+} from "./views/chrome.ts"
 import { drawDivider } from "./views/draw.ts"
 import { computeLayout } from "./views/layout.ts"
 import { drawPeek, drawTable } from "./views/list.ts"
@@ -63,6 +70,8 @@ export interface AppDeps {
   scanPorts?: () => Promise<ScanResult>
   killProcess?: (pid: number, force: boolean) => KillResult
   getProcessDetails?: (row: PortProcess) => Promise<DetailLine[]>
+  openUrl?: (url: string) => Promise<boolean>
+  probeHttp?: (url: string) => Promise<HttpProbe>
   refreshMs?: number
   toastMs?: number
 }
@@ -88,6 +97,8 @@ export function createPortPatrolApp(
   const scanFn = deps.scanPorts ?? scanPorts
   const killFn = deps.killProcess ?? killProcess
   const detailsFn = deps.getProcessDetails ?? getProcessDetails
+  const openUrlFn = deps.openUrl ?? openUrl
+  const probeFn = deps.probeHttp ?? probeHttp
   const refreshMs = deps.refreshMs ?? 2000
   const toastMs = deps.toastMs ?? 3000
 
@@ -119,6 +130,7 @@ export function createPortPatrolApp(
   let toastTimer: ReturnType<typeof setTimeout> | null = null
   let liveTimer: ReturnType<typeof setInterval> | null = null
   let detailsRequest = 0
+  let probeRequest = 0
   let listHeight = 1
   let disposed = false
 
@@ -138,6 +150,7 @@ export function createPortPatrolApp(
   }
 
   function showMessage(text: string, type: Message["type"] = "info"): void {
+    if (disposed) return
     if (toastTimer !== null) {
       clearTimeout(toastTimer)
       pending.delete(toastTimer)
@@ -270,13 +283,53 @@ export function createPortPatrolApp(
     }
   }
 
-  function copySelected(frame: Frame): void {
+  function currentRow(): PortProcess | undefined {
     const rows = rowsNow()
-    const row = rows[indexNow(rows)]
+    return rows[indexNow(rows)]
+  }
+
+  function copySelected(frame: Frame): void {
+    const row = currentRow()
     if (!row) return
-    const text = whereOf(row)
-    frame.copy(text)
-    showMessage(`Copied: ${text}`, "success")
+    const value = whereOf(row)
+    frame.copy(value)
+    showMessage(`Copied: ${value}`, "success")
+  }
+
+  function copyUrl(frame: Frame): void {
+    const row = currentRow()
+    if (!row) return
+    const url = localUrl(row)
+    frame.copy(url)
+    showMessage(`Copied: ${url}`, "success")
+  }
+
+  function openSelectedUrl(): void {
+    const row = currentRow()
+    if (!row) return
+    const url = localUrl(row)
+    void openUrlFn(url).then((ok) => {
+      showMessage(ok ? `Opened ${url}` : `Could not open ${url}`, ok ? "success" : "error")
+    })
+  }
+
+  function probeSelected(): void {
+    const row = currentRow()
+    if (!row) return
+    const request = ++probeRequest
+    const url = localUrl(row)
+    showMessage(`Probing ${url}…`)
+    void probeFn(url).then((result) => {
+      if (probeRequest !== request) return
+      if (result.status === null) {
+        showMessage(`Probe failed: ${result.error ?? "no HTTP response"}`, "error")
+        return
+      }
+      showMessage(
+        `HTTP ${result.status} · ${result.ms} ms`,
+        result.status < 400 ? "success" : "error"
+      )
+    })
   }
 
   function searchKey(key: Key): boolean {
@@ -418,6 +471,15 @@ export function createPortPatrolApp(
       case "copy":
         copySelected(frame)
         break
+      case "copyUrl":
+        copyUrl(frame)
+        break
+      case "openUrl":
+        openSelectedUrl()
+        break
+      case "probe":
+        probeSelected()
+        break
       case "rescan":
         void refresh()
         showMessage("Rescanning…")
@@ -527,7 +589,9 @@ export function createPortPatrolApp(
         listHeight,
         state.sortField,
         state.sortOrder,
-        udpHidden
+        udpHidden,
+        state.search.trim(),
+        state.scan === null && state.scanning
       )
 
       if (layout.peek) {
@@ -577,10 +641,53 @@ export function createPortPatrolApp(
   }
 }
 
-function hintsFor(columns: number): string {
-  if (columns >= 104) {
-    return "↑↓ move · / filter · ⏎ kill · i details · c copy · r rescan · w live · t udp · s sort · ? help · q quit"
+function hintsFor(columns: number): KeyHint[] {
+  if (columns >= 116) {
+    return [
+      ["↑↓", "move"],
+      ["/", "filter"],
+      ["⏎", "kill"],
+      ["i", "details"],
+      ["c/u", "copy"],
+      ["b", "open"],
+      ["p", "probe"],
+      ["w", "live"],
+      ["t", "udp"],
+      ["s", "sort"],
+      ["?", "help"],
+      ["q", "quit"]
+    ]
   }
-  if (columns >= 72) return "↑↓ · / filter · ⏎ kill · i details · ? help · q quit"
-  return "↑↓ · / · ⏎ · ? · q"
+  if (columns >= 104) {
+    return [
+      ["↑↓", "move"],
+      ["/", "filter"],
+      ["⏎", "kill"],
+      ["i", "details"],
+      ["c/u", "copy"],
+      ["b", "open"],
+      ["p", "probe"],
+      ["?", "help"],
+      ["q", "quit"]
+    ]
+  }
+  if (columns >= 72) {
+    return [
+      ["↑↓", ""],
+      ["/", "filter"],
+      ["⏎", "kill"],
+      ["i", "details"],
+      ["b", "open"],
+      ["p", "probe"],
+      ["?", ""],
+      ["q", ""]
+    ]
+  }
+  return [
+    ["↑↓", ""],
+    ["/", ""],
+    ["⏎", ""],
+    ["?", ""],
+    ["q", ""]
+  ]
 }

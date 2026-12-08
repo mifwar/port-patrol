@@ -11,6 +11,9 @@ export type Command =
   | "forceKill"
   | "details"
   | "copy"
+  | "copyUrl"
+  | "openUrl"
+  | "probe"
   | "rescan"
   | "toggleLive"
   | "toggleUdp"
@@ -41,6 +44,9 @@ export const KEYMAP: Binding[] = [
   { command: "forceKill", keys: ["K"], label: "K", description: "Kill with SIGKILL preselected" },
   { command: "details", keys: ["i"], label: "i", description: "Process details" },
   { command: "copy", keys: ["c"], label: "c", description: "Copy project path / command" },
+  { command: "copyUrl", keys: ["u"], label: "u", description: "Copy localhost URL" },
+  { command: "openUrl", keys: ["b"], label: "b", description: "Open URL in the browser" },
+  { command: "probe", keys: ["p"], label: "p", description: "HTTP probe (status + latency)" },
   { command: "rescan", keys: ["r"], label: "r", description: "Rescan now" },
   { command: "toggleLive", keys: ["w"], label: "w", description: "Pause / resume live refresh" },
   { command: "toggleUdp", keys: ["t"], label: "t", description: "Show / hide UDP ports" },

@@ -105,6 +105,78 @@ test("fuzzy fallback finds a typo match", async (t) => {
   assert.match(app.screen().join("\n"), /5432/)
 })
 
+test("shows a scanning placeholder before the first result", async (t) => {
+  let release: (result: ScanResult) => void = () => {}
+  const scan = new Promise<ScanResult>((resolve) => {
+    release = resolve
+  })
+  const controller = createPortPatrolApp(undefined, false, {
+    scanPorts: () => scan,
+    refreshMs: 1_000_000
+  })
+  const app = createTestApp({
+    view: controller.view,
+    keys: controller.keys,
+    columns: 110,
+    rows: 30
+  })
+  controller.bind(
+    () => app.frame.redraw(),
+    () => {}
+  )
+  t.after(() => controller.dispose())
+
+  void controller.start()
+  app.settle()
+  assert.match(app.screen().join("\n"), /Scanning ports…/)
+
+  release(scanResult(PORTS))
+  await new Promise((resolve) => setImmediate(resolve))
+  app.settle()
+  assert.match(app.screen().join("\n"), /3000/)
+})
+
+test("u copies the local URL of the selected port", async (t) => {
+  const { app } = await boot(t)
+  app.press("u")
+  assert.deepEqual(app.copied(), ["http://127.0.0.1:3000"])
+})
+
+test("b opens the selected port through the injected opener", async (t) => {
+  const opened: string[] = []
+  const { app } = await boot(t, {
+    openUrl: async (url) => {
+      opened.push(url)
+      return true
+    }
+  })
+  app.press("b")
+  await new Promise((resolve) => setImmediate(resolve))
+  app.settle()
+  assert.deepEqual(opened, ["http://127.0.0.1:3000"])
+  assert.match(app.screen().join("\n"), /Opened http:\/\/127\.0\.0\.1:3000/)
+})
+
+test("p reports HTTP status and latency", async (t) => {
+  const { app } = await boot(t, {
+    probeHttp: async () => ({ status: 200, ms: 14 })
+  })
+  app.press("p")
+  await new Promise((resolve) => setImmediate(resolve))
+  app.settle()
+  assert.match(app.screen().join("\n"), /HTTP 200 · 14 ms/)
+})
+
+test("p reports a failed probe", async (t) => {
+  const { app } = await boot(t, {
+    probeHttp: async () => ({ status: null, ms: 3000, error: "Failed to connect" })
+  })
+  app.press("p")
+  await new Promise((resolve) => setImmediate(resolve))
+  app.settle()
+  assert.match(app.screen().join("\n"), /Probe failed: Failed to connect/)
+})
+
 test("t toggles UDP rows", async (t) => {
   const { app } = await boot(t)
   assert.match(app.screen().join("\n"), /6000/)

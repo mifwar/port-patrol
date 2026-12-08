@@ -18,6 +18,8 @@ standalone native executable: ~1.9 MB, ~6 ms startup, no Node.js runtime.
   a fallback) and **sort** by port, pid or name
 - **Details view** with start time, parent process, CPU/memory and full command
 - **Copy** the project path or command to the clipboard with one key
+- **Open or copy** the local URL (`b` / `u`), and **probe** it for HTTP status
+  and latency (`p`) without leaving the terminal
 - **Scriptable**: `pp --json` / `pp --csv` for shell pipelines
 - **Fast**: three batched subprocess calls per scan (~100ms), no more
   per-process `ps`/`lsof` fan-out
@@ -74,6 +76,9 @@ pp --csv > ports.csv
 | `K`      | Kill with SIGKILL preselected    |
 | `i`      | Process details                  |
 | `c`      | Copy project path / command      |
+| `u`      | Copy `http://127.0.0.1:<port>`   |
+| `b`      | Open the URL in the browser      |
+| `p`      | HTTP probe (status + latency)    |
 | `r`      | Rescan now                       |
 | `w`      | Pause / resume live refresh      |
 | `t`      | Show / hide UDP ports            |

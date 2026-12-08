@@ -2,6 +2,8 @@ import { text, truncate, widthOf, type Frame, type Rect } from "tui"
 import { theme } from "../utils/theme.ts"
 import { drawSpans, type Span } from "./draw.ts"
 
+export type KeyHint = readonly [key: string, label: string]
+
 /** Top line: app name and tagline on the left, live status on the right. */
 export function drawHeader(
   frame: Frame,
@@ -14,25 +16,33 @@ export function drawHeader(
 ): void {
   if (rect.rows <= 0 || rect.columns <= 2) return
 
-  const right =
-    rect.columns < 64
-      ? live
-        ? "● live"
-        : "○ paused"
-      : `${live ? "● live" : "○ paused"} · ${scanning ? "scanning…" : `${total} ports · ${age}`}`
+  const narrow = rect.columns < 64
+  const status: Span[] = [
+    { text: live ? "●" : "○", fg: live ? theme.green : theme.amber },
+    { text: live ? " live" : " paused", fg: theme.overlay }
+  ]
+  if (!narrow) {
+    status.push({ text: " · ", fg: theme.overlay })
+    status.push(
+      scanning
+        ? { text: "scanning…", fg: theme.blue }
+        : { text: `${total} ports · ${age}`, fg: theme.overlay }
+    )
+  }
+  const rightLength = status.reduce((sum, span) => sum + widthOf(span.text), 0)
 
   const parts = ["who's using my ports?"]
   if (shown !== total) parts.push(`${shown}/${total} shown`)
 
   // Pre-truncated: the left text cannot overlap the right status on narrow panes.
-  const room = Math.max(1, rect.columns - 2 - widthOf(right) - 1)
+  const room = Math.max(1, rect.columns - 2 - rightLength - 1)
   const brand = "Port Patrol".slice(0, Math.max(1, room - 1))
   let tail = ` · ${parts.join(" · ")}`
   if (widthOf(brand) + widthOf(tail) > room) {
     tail = room - widthOf(brand) > 12 ? `${truncate(tail, room - widthOf(brand) - 1)}…` : ""
   }
 
-  const rightX = Math.max(rect.x + 1, rect.x + rect.columns - 1 - widthOf(right))
+  const rightX = Math.max(rect.x + 1, rect.x + rect.columns - 1 - rightLength)
   const leftClip: Rect = {
     x: rect.x + 1,
     y: rect.y,
@@ -53,14 +63,7 @@ export function drawHeader(
     rows: 1
   }
   if (rightClip.columns > 0) {
-    text(
-      frame,
-      rightX,
-      rect.y,
-      truncate(right, rightClip.columns),
-      { fg: theme.overlay },
-      rightClip
-    )
+    drawSpans(frame, rightX, rect.y, rightClip, status)
   }
 }
 
@@ -96,11 +99,11 @@ export function drawSearchInput(frame: Frame, rect: Rect, value: string, matches
   )
 }
 
-/** Bottom line: the toast when there is one, otherwise the key hints. */
+/** Bottom line: the toast when there is one, otherwise colored key hints. */
 export function drawStatusBar(
   frame: Frame,
   rect: Rect,
-  hints: string,
+  hints: readonly KeyHint[],
   message: string | null,
   messageType: "info" | "success" | "error" = "info"
 ): void {
@@ -113,7 +116,14 @@ export function drawStatusBar(
     text(frame, clip.x, rect.y, truncate(message, clip.columns), { fg: color }, clip)
     return
   }
-  text(frame, clip.x, rect.y, truncate(hints, clip.columns), { fg: theme.overlay }, clip)
+
+  const spans: Span[] = []
+  for (let i = 0; i < hints.length; i++) {
+    if (i > 0) spans.push({ text: " · ", fg: theme.overlay })
+    spans.push({ text: hints[i][0], fg: theme.blue })
+    if (hints[i][1]) spans.push({ text: ` ${hints[i][1]}`, fg: theme.overlay })
+  }
+  drawSpans(frame, clip.x, rect.y, clip, spans)
 }
 
 export function drawTooSmall(frame: Frame, rect: Rect, width: number, height: number): void {
